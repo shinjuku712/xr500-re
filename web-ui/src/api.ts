@@ -146,7 +146,10 @@ export const api = {
       body: JSON.stringify(place),
     }),
 
-  updateCustomPlace: (placeId: string, patch: { name?: string; color?: string; passes?: number }) =>
+  updateCustomPlace: (
+    placeId: string,
+    patch: { name?: string; color?: string; passes?: number; x1?: number; y1?: number; x2?: number; y2?: number },
+  ) =>
     req<{ status: string; place: import('./types').CustomPlace }>(`/api/map/places/${placeId}`, {
       method: 'PATCH',
       body: JSON.stringify(patch),

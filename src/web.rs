@@ -115,6 +115,10 @@ struct PlacePatchReq {
     name: Option<String>,
     color: Option<String>,
     passes: Option<u8>,
+    x1: Option<f64>,
+    y1: Option<f64>,
+    x2: Option<f64>,
+    y2: Option<f64>,
 }
 
 pub fn build_router(state: AppState) -> Router {
@@ -441,6 +445,12 @@ async fn patch_place(
     AxumPath(id): AxumPath<String>,
     Json(req): Json<PlacePatchReq>,
 ) -> impl IntoResponse {
+    if let (Some(x1), Some(y1), Some(x2), Some(y2)) = (req.x1, req.y1, req.x2, req.y2) {
+        match s.map.update_place_rect(&id, x1, y1, x2, y2) {
+            Some(p) => return (StatusCode::OK, Json(json!({"status": "ok", "place": p}))),
+            None => return (StatusCode::NOT_FOUND, Json(json!({"error": "not found"}))),
+        }
+    }
     match s.map.update_place(&id, req.name, req.color, req.passes) {
         Some(p) => (StatusCode::OK, Json(json!({"status": "ok", "place": p}))),
         None => (StatusCode::NOT_FOUND, Json(json!({"error": "not found"}))),

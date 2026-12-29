@@ -80,6 +80,19 @@ pub struct CustomPlace {
     pub y2: f64,
     pub area_m2: f64,
     pub passes: u8,
+    // Real-world anchor (Tuya units), captured once at draw time. The grid's
+    // pixel origin shifts as HoSLAM's bounding box grows with exploration, so
+    // x1..y2 above are re-derived from this anchor on every read (see
+    // `located_place`) instead of being trusted as-is; otherwise an old place
+    // silently re-targets whatever room now sits at that stale pixel offset.
+    #[serde(default)]
+    pub tx1: i32,
+    #[serde(default)]
+    pub ty1: i32,
+    #[serde(default)]
+    pub tx2: i32,
+    #[serde(default)]
+    pub ty2: i32,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -162,23 +175,48 @@ impl MapState {
             .collect()
     }
 
-    pub fn pixel_to_tuya(&self, px: f64, py: f64) -> (i16, i16) {
-        let (ox, oy) = if let Some(h) = &self.hoslam {
+    fn current_origin(&self) -> (f64, f64) {
+        if let Some(h) = &self.hoslam {
             if let Some((snap, _)) = h.snapshot(None) {
-                (snap.origin_x as f64, snap.origin_y as f64)
-            } else if let Some(ov) = &self.overlay {
-                (ov.origin_x as f64, ov.origin_y as f64)
-            } else {
-                (450.0, 620.0)
+                return (snap.origin_x as f64, snap.origin_y as f64);
             }
-        } else if let Some(ov) = &self.overlay {
-            (ov.origin_x as f64, ov.origin_y as f64)
-        } else {
-            (450.0, 620.0)
-        };
+        }
+        if let Some(ov) = &self.overlay {
+            return (ov.origin_x as f64, ov.origin_y as f64);
+        }
+        (450.0, 620.0)
+    }
+
+    pub fn pixel_to_tuya(&self, px: f64, py: f64) -> (i16, i16) {
+        let (ox, oy) = self.current_origin();
         let tx = (px * 10.0 - ox).round().clamp(-32768.0, 32767.0) as i16;
         let ty = (oy - py * 10.0).round().clamp(-32768.0, 32767.0) as i16;
         (tx, ty)
+    }
+
+    /// Inverse of `pixel_to_tuya`, using today's live origin. Used to re-derive
+    /// a saved place's on-screen/send-time pixel rect from its stable Tuya anchor.
+    pub fn tuya_to_pixel(&self, tx: f64, ty: f64) -> (f64, f64) {
+        let (ox, oy) = self.current_origin();
+        let px = (tx + ox) / 10.0;
+        let py = (oy - ty) / 10.0;
+        (px, py)
+    }
+
+    /// Returns `p` with x1..y2 refreshed from its Tuya anchor against the
+    /// current map origin, so it renders/sends at the right real-world spot
+    /// even after the SLAM map's bounding box has shifted since it was drawn.
+    fn located_place(&self, p: &CustomPlace) -> CustomPlace {
+        let mut out = p.clone();
+        if p.tx1 != 0 || p.ty1 != 0 || p.tx2 != 0 || p.ty2 != 0 {
+            let (x1, y1) = self.tuya_to_pixel(p.tx1 as f64, p.ty1 as f64);
+            let (x2, y2) = self.tuya_to_pixel(p.tx2 as f64, p.ty2 as f64);
+            out.x1 = x1.min(x2);
+            out.y1 = y1.min(y2);
+            out.x2 = x1.max(x2);
+            out.y2 = y1.max(y2);
+        }
+        out
     }
 
     pub fn to_api_json(&self, is_moving: bool) -> Value {
@@ -214,7 +252,7 @@ impl MapState {
                         "no_go_zones": cfg.no_go_zones,
                         "virtual_walls": cfg.virtual_walls,
                         "poop_hazards": cfg.poop_hazards,
-                        "custom_places": cfg.custom_places
+                        "custom_places": cfg.custom_places.iter().map(|p| self.located_place(p)).collect::<Vec<_>>()
                     },
                     "robot": {
                         "x": snap.robot_x,
@@ -254,7 +292,7 @@ impl MapState {
                     "no_go_zones": cfg.no_go_zones,
                     "virtual_walls": cfg.virtual_walls,
                     "poop_hazards": cfg.poop_hazards,
-                    "custom_places": cfg.custom_places
+                    "custom_places": cfg.custom_places.iter().map(|p| self.located_place(p)).collect::<Vec<_>>()
                 },
                 "robot": {
                     "x": ov.dock_x, "y": ov.dock_y, "heading": 0.0,
@@ -279,7 +317,7 @@ impl MapState {
                 "no_go_zones": cfg.no_go_zones,
                 "virtual_walls": cfg.virtual_walls,
                 "poop_hazards": cfg.poop_hazards,
-                "custom_places": cfg.custom_places
+                "custom_places": cfg.custom_places.iter().map(|p| self.located_place(p)).collect::<Vec<_>>()
             },
             "robot": {
                 "x": 0.0, "y": 0.0, "heading": 0.0,
@@ -419,6 +457,8 @@ impl MapState {
         let (min_x, max_x) = (x1.min(x2), x1.max(x2));
         let (min_y, max_y) = (y1.min(y2), y1.max(y2));
         let area_m2 = (((max_x - min_x) * 0.05 * (max_y - min_y) * 0.05) * 10.0).round() / 10.0;
+        let (tx1, ty1) = self.pixel_to_tuya(min_x, min_y);
+        let (tx2, ty2) = self.pixel_to_tuya(max_x, max_y);
         let p = CustomPlace {
             id: Uuid::new_v4().to_string()[..8].to_string(),
             name: if name.trim().is_empty() {
@@ -433,10 +473,45 @@ impl MapState {
             y2: max_y,
             area_m2,
             passes: passes.clamp(1, 2),
+            tx1: tx1 as i32,
+            ty1: ty1 as i32,
+            tx2: tx2 as i32,
+            ty2: ty2 as i32,
         };
         cfg.custom_places.push(p.clone());
         self.save(&cfg);
         p
+    }
+
+    /// Resizes an existing place to a new pixel rect, recomputing its Tuya
+    /// anchor and area at the current origin. Used by the drag-resize UI.
+    pub fn update_place_rect(
+        &self,
+        id: &str,
+        x1: f64,
+        y1: f64,
+        x2: f64,
+        y2: f64,
+    ) -> Option<CustomPlace> {
+        let (min_x, max_x) = (x1.min(x2), x1.max(x2));
+        let (min_y, max_y) = (y1.min(y2), y1.max(y2));
+        let area_m2 = (((max_x - min_x) * 0.05 * (max_y - min_y) * 0.05) * 10.0).round() / 10.0;
+        let (tx1, ty1) = self.pixel_to_tuya(min_x, min_y);
+        let (tx2, ty2) = self.pixel_to_tuya(max_x, max_y);
+        let mut cfg = self.cfg.lock().unwrap();
+        let p = cfg.custom_places.iter_mut().find(|p| p.id == id)?;
+        p.x1 = min_x;
+        p.y1 = min_y;
+        p.x2 = max_x;
+        p.y2 = max_y;
+        p.area_m2 = area_m2;
+        p.tx1 = tx1 as i32;
+        p.ty1 = ty1 as i32;
+        p.tx2 = tx2 as i32;
+        p.ty2 = ty2 as i32;
+        let cloned = p.clone();
+        self.save(&cfg);
+        Some(cloned)
     }
 
     pub fn update_place(

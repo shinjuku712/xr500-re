@@ -412,6 +412,10 @@ export default function App() {
           setPlaceNameInput(pl.name);
           setPlaceColorInput(pl.color);
         }}
+        onResizePlace={async (placeId, rect) => {
+          await api.updateCustomPlace(placeId, rect);
+          refreshAll();
+        }}
         onDraftNewPlace={(rect) => {
           setNewPlaceRect(rect);
           setPlaceNameInput('');
