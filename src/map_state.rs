@@ -366,6 +366,18 @@ impl MapState {
         w
     }
 
+    pub fn update_vwall(&self, id: &str, x1: f64, y1: f64, x2: f64, y2: f64) -> Option<VirtualWall> {
+        let mut cfg = self.cfg.lock().unwrap();
+        let w = cfg.virtual_walls.iter_mut().find(|w| w.id == id)?;
+        w.x1 = x1;
+        w.y1 = y1;
+        w.x2 = x2;
+        w.y2 = y2;
+        let cloned = w.clone();
+        self.save(&cfg);
+        Some(cloned)
+    }
+
     pub fn delete_vwall(&self, id: &str) -> bool {
         let mut cfg = self.cfg.lock().unwrap();
         let before = cfg.virtual_walls.len();

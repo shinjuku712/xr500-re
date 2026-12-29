@@ -94,6 +94,13 @@ struct VWallReq {
     y2: f64,
 }
 #[derive(Deserialize)]
+struct VWallPatchReq {
+    x1: f64,
+    y1: f64,
+    x2: f64,
+    y2: f64,
+}
+#[derive(Deserialize)]
 struct PoopReq {
     x: f64,
     y: f64,
@@ -141,7 +148,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/map/nogo", post(post_nogo))
         .route("/api/map/nogo/{zone_id}", delete(delete_nogo))
         .route("/api/map/vwall", post(post_vwall))
-        .route("/api/map/vwall/{wall_id}", delete(delete_vwall))
+        .route("/api/map/vwall/{wall_id}", patch(patch_vwall).delete(delete_vwall))
         .route("/api/map/poop", post(post_poop))
         .route("/api/map/poop/{hazard_id}", delete(delete_poop))
         .route("/api/map/push-nogo", post(post_push_nogo))
@@ -392,6 +399,17 @@ async fn delete_vwall(State(s): State<AppState>, AxumPath(id): AxumPath<String>)
         (StatusCode::OK, Json(json!({"status": "ok", "deleted": id})))
     } else {
         (StatusCode::NOT_FOUND, Json(json!({"error": "not found"})))
+    }
+}
+
+async fn patch_vwall(
+    State(s): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<VWallPatchReq>,
+) -> impl IntoResponse {
+    match s.map.update_vwall(&id, req.x1, req.y1, req.x2, req.y2) {
+        Some(w) => (StatusCode::OK, Json(json!({"status": "ok", "wall": w}))),
+        None => (StatusCode::NOT_FOUND, Json(json!({"error": "not found"}))),
     }
 }
 

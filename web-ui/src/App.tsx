@@ -83,6 +83,7 @@ export default function App() {
   const [toolMode, setToolMode] = useState<ToolMode>('rooms');
   const [selectedRoomIds, setSelectedRoomIds] = useState<number[]>([]);
   const [selectedPlaceIds, setSelectedPlaceIds] = useState<string[]>([]);
+  const [selectedWallId, setSelectedWallId] = useState<string | null>(null);
   const [roomPasses, setRoomPasses] = useState<number>(1);
   const [draftZones, setDraftZones] = useState<DraftZone[]>([]);
   const [draftPin, setDraftPin] = useState<TargetPin | null>(null);
@@ -196,9 +197,18 @@ export default function App() {
       else if (e.key === '7') setToolMode('vwall');
       else if (e.key === '8' || e.key.toLowerCase() === 'h') setToolMode('pan');
       else if (e.key.toLowerCase() === 'r') setFitTrigger((n) => n + 1);
+      else if ((e.key === 'Delete' || e.key === 'Backspace') && selectedWallId) {
+        const wallId = selectedWallId;
+        setSelectedWallId(null);
+        api.deleteVirtualWall(wallId).then(() => {
+          pushToast('Virtual wall deleted');
+          refreshAll();
+        });
+      }
       else if (e.key === 'Escape') {
         setSelectedRoomIds([]);
         setSelectedPlaceIds([]);
+        setSelectedWallId(null);
         setDraftZones([]);
         setDraftPin(null);
         setPendingAction(null);
@@ -209,7 +219,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, []);
+  }, [selectedWallId, refreshAll, pushToast]);
 
   const runWithPoopCheck = (label: string, fn: () => Promise<void>) => {
     if (preFlightGate) {
@@ -434,6 +444,12 @@ export default function App() {
           pushToast('Virtual Wall saved');
           refreshAll();
         }}
+        selectedWallId={selectedWallId}
+        onSelectWall={setSelectedWallId}
+        onMoveVWall={async (wallId, rect) => {
+          await api.updateVirtualWall(wallId, rect);
+          refreshAll();
+        }}
         onDropPoop={handleDropPoop}
         brushRadiusPx={brushRadiusPx}
         fitTrigger={fitTrigger}
@@ -628,6 +644,7 @@ export default function App() {
         toolMode === 'place' ||
         selectedRoomIds.length > 0 ||
         selectedPlaceIds.length > 0 ||
+        selectedWallId ||
         draftZones.length > 0 ||
         draftPin) && (
         <div className="pointer-events-none fixed inset-x-0 bottom-20 z-30 flex justify-center px-4">
@@ -665,6 +682,11 @@ export default function App() {
                 />
               </div>
             )}
+            {selectedWallId && (
+              <span className="text-[#e5e5ea]">
+                Virtual Wall selected — drag an endpoint to move it, <span className="font-semibold text-white">Delete</span> to remove
+              </span>
+            )}
             {(selectedRoomIds.length > 0 || selectedPlaceIds.length > 0) && (
               <div className="flex items-center gap-1.5">
                 <span className="text-[#c7c7cc]">Passes</span>
@@ -680,6 +702,20 @@ export default function App() {
                   </button>
                 ))}
               </div>
+            )}
+            {selectedWallId && (
+              <button
+                onClick={async () => {
+                  const wallId = selectedWallId;
+                  setSelectedWallId(null);
+                  await api.deleteVirtualWall(wallId);
+                  pushToast('Virtual wall deleted');
+                  refreshAll();
+                }}
+                className="flex items-center gap-1 text-[13px] font-medium text-[#ff453a] hover:text-[#ff6961]"
+              >
+                <Trash2 className="h-3.5 w-3.5" /> Delete Wall
+              </button>
             )}
             {(selectedRoomIds.length > 0 || selectedPlaceIds.length > 0 || draftZones.length > 0 || draftPin) && (
               <button

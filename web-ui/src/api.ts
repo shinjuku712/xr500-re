@@ -119,6 +119,12 @@ export const api = {
   deleteVirtualWall: (wallId: string) =>
     req<{ status: string }>(`/api/map/vwall/${wallId}`, { method: 'DELETE' }),
 
+  updateVirtualWall: (wallId: string, rect: { x1: number; y1: number; x2: number; y2: number }) =>
+    req<{ status: string; wall: import('./types').VirtualWall }>(`/api/map/vwall/${wallId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(rect),
+    }),
+
   addPoopHazard: (x: number, y: number, radius_px = 10, label = 'Pet Hazard') =>
     req<{ status: string; packet: PacketSummary }>('/api/map/poop', {
       method: 'POST',

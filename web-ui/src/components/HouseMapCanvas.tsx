@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState, useCallback, useMemo } from 'react';
-import type { CustomPlace, DraftZone, MapState, Room, TargetPin, ToolMode } from '../types';
+import type { CustomPlace, DraftZone, MapState, Room, TargetPin, ToolMode, VirtualWall } from '../types';
 
 interface HouseMapCanvasProps {
   mapState: MapState | null;
@@ -18,6 +18,9 @@ interface HouseMapCanvasProps {
   onSetDraftPin: (pin: TargetPin) => void;
   onAddNoGo: (x1: number, y1: number, x2: number, y2: number) => void;
   onAddVWall: (x1: number, y1: number, x2: number, y2: number) => void;
+  selectedWallId: string | null;
+  onSelectWall: (wallId: string | null) => void;
+  onMoveVWall: (wallId: string, rect: { x1: number; y1: number; x2: number; y2: number }) => void;
   onDropPoop: (x: number, y: number) => void;
   brushRadiusPx: number;
   fitTrigger: number;
@@ -65,6 +68,9 @@ export const HouseMapCanvas: React.FC<HouseMapCanvasProps> = ({
   onSetDraftPin,
   onAddNoGo,
   onAddVWall,
+  selectedWallId,
+  onSelectWall,
+  onMoveVWall,
   onDropPoop,
   brushRadiusPx,
   fitTrigger,
@@ -91,7 +97,7 @@ export const HouseMapCanvas: React.FC<HouseMapCanvasProps> = ({
   const smoothRobotRef = useRef({ x: 0, y: 0, heading: 0, init: false });
 
   const dragRef = useRef<{
-    type: 'none' | 'pan' | 'zone' | 'place' | 'nogo' | 'vwall' | 'brush';
+    type: 'none' | 'pan' | 'zone' | 'place' | 'nogo' | 'vwall' | 'brush' | 'wallmove';
     startScreenX: number;
     startScreenY: number;
     startCamX: number;
@@ -101,6 +107,9 @@ export const HouseMapCanvas: React.FC<HouseMapCanvasProps> = ({
     curWX: number;
     curWY: number;
     brushPts: [number, number][];
+    wallId?: string | null;
+    wallFixedX?: number;
+    wallFixedY?: number;
   }>({
     type: 'none',
     startScreenX: 0,
@@ -112,6 +121,9 @@ export const HouseMapCanvas: React.FC<HouseMapCanvasProps> = ({
     curWX: 0,
     curWY: 0,
     brushPts: [],
+    wallId: null,
+    wallFixedX: 0,
+    wallFixedY: 0,
   });
 
   const hoveredRoomIdRef = useRef<number | null>(null);
@@ -222,6 +234,7 @@ export const HouseMapCanvas: React.FC<HouseMapCanvasProps> = ({
     toolMode,
     selectedRoomIds,
     selectedPlaceIds,
+    selectedWallId,
     draftZones,
     draftPin,
     showGrid,
@@ -234,6 +247,7 @@ export const HouseMapCanvas: React.FC<HouseMapCanvasProps> = ({
     toolMode,
     selectedRoomIds,
     selectedPlaceIds,
+    selectedWallId,
     draftZones,
     draftPin,
     showGrid,
@@ -250,6 +264,15 @@ export const HouseMapCanvas: React.FC<HouseMapCanvasProps> = ({
     return {
       x: (sx - offsetX) / scale,
       y: real ? (sy - offsetY) / scale : -(sy - offsetY) / scale,
+    };
+  }, []);
+
+  const worldToScreen = useCallback((wx: number, wy: number) => {
+    const { scale, offsetX, offsetY } = camRef.current;
+    const real = Boolean(propsRef.current.mapState?.floorplan?.is_real_slam);
+    return {
+      x: wx * scale + offsetX,
+      y: real ? wy * scale + offsetY : -wy * scale + offsetY,
     };
   }, []);
 
@@ -359,6 +382,7 @@ export const HouseMapCanvas: React.FC<HouseMapCanvasProps> = ({
         mapState: ms,
         selectedRoomIds: selIds,
         selectedPlaceIds: selPlaceIds,
+        selectedWallId: selWallId,
         draftZones: dZones,
         draftPin: dPin,
         showGrid: sGrid,
@@ -569,18 +593,40 @@ export const HouseMapCanvas: React.FC<HouseMapCanvasProps> = ({
       }
 
       // 7. Virtual Walls
+      const wmoving = dragRef.current.type === 'wallmove' ? dragRef.current : null;
       for (const vw of floorplan.virtual_walls || []) {
-        const a = w2s(vw.x1, vw.y1);
-        const b = w2s(vw.x2, vw.y2);
+        const live = wmoving && wmoving.wallId === vw.id;
+        const a = live ? w2s(wmoving!.wallFixedX!, wmoving!.wallFixedY!) : w2s(vw.x1, vw.y1);
+        const b = live ? w2s(wmoving!.curWX, wmoving!.curWY) : w2s(vw.x2, vw.y2);
+        const isSelWall = selWallId === vw.id;
         ctx.save();
-        ctx.strokeStyle = '#f43f5e';
-        ctx.lineWidth = 2.5;
+        ctx.strokeStyle = isSelWall ? '#fda4af' : '#f43f5e';
+        ctx.lineWidth = isSelWall ? 3.5 : 2.5;
         ctx.setLineDash([6, 4]);
+        if (isSelWall) {
+          ctx.shadowColor = 'rgba(244, 63, 94, 0.55)';
+          ctx.shadowBlur = 10;
+        }
         ctx.beginPath();
         ctx.moveTo(a.x, a.y);
         ctx.lineTo(b.x, b.y);
         ctx.stroke();
         ctx.restore();
+
+        if (toolMode === 'rooms' && isSelWall) {
+          ctx.save();
+          ctx.setLineDash([]);
+          for (const c of [a, b]) {
+            ctx.fillStyle = '#fda4af';
+            ctx.strokeStyle = '#09090b';
+            ctx.lineWidth = 1.5;
+            ctx.beginPath();
+            ctx.arc(c.x, c.y, 6, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.stroke();
+          }
+          ctx.restore();
+        }
       }
 
       // 8. Live Ice-Blue Trajectory Trail (HoSLAM Port 9999)
@@ -873,6 +919,51 @@ export const HouseMapCanvas: React.FC<HouseMapCanvasProps> = ({
     return null;
   }, []);
 
+  // Returns the opposite (fixed) endpoint in world space when (sx, sy) lands on one
+  // of the 2 endpoint handles of the single selected virtual wall, else null.
+  const hitTestVWallEndpoint = useCallback(
+    (sx: number, sy: number): { wallId: string; fixedX: number; fixedY: number } | null => {
+      const selId = propsRef.current.selectedWallId;
+      if (!selId) return null;
+      const walls = propsRef.current.mapState?.floorplan?.virtual_walls || [];
+      const vw = walls.find((w) => w.id === selId);
+      if (!vw) return null;
+      const endpoints: [number, number, number, number][] = [
+        [vw.x1, vw.y1, vw.x2, vw.y2],
+        [vw.x2, vw.y2, vw.x1, vw.y1],
+      ];
+      for (const [hx, hy, fx, fy] of endpoints) {
+        const s = worldToScreen(hx, hy);
+        if (Math.hypot(s.x - sx, s.y - sy) <= 9) {
+          return { wallId: vw.id, fixedX: fx, fixedY: fy };
+        }
+      }
+      return null;
+    },
+    [worldToScreen]
+  );
+
+  const hitTestVWall = useCallback(
+    (sx: number, sy: number): VirtualWall | null => {
+      const walls = propsRef.current.mapState?.floorplan?.virtual_walls || [];
+      for (let i = walls.length - 1; i >= 0; i--) {
+        const vw = walls[i];
+        const a = worldToScreen(vw.x1, vw.y1);
+        const b = worldToScreen(vw.x2, vw.y2);
+        const dx = b.x - a.x;
+        const dy = b.y - a.y;
+        const lenSq = dx * dx + dy * dy;
+        let t = lenSq === 0 ? 0 : ((sx - a.x) * dx + (sy - a.y) * dy) / lenSq;
+        t = Math.max(0, Math.min(1, t));
+        const px = a.x + t * dx;
+        const py = a.y + t * dy;
+        if (Math.hypot(sx - px, sy - py) <= 8) return vw;
+      }
+      return null;
+    },
+    [worldToScreen]
+  );
+
   const hitTestRoom = useCallback((wx: number, wy: number): Room | null => {
     const fp = propsRef.current.mapState?.floorplan;
     if (!fp || !fp.is_real_slam || !propsRef.current.slamGrid || !fp.width || !fp.height) return null;
@@ -908,6 +999,28 @@ export const HouseMapCanvas: React.FC<HouseMapCanvasProps> = ({
   const handleMouseDown = (e: React.MouseEvent) => {
     const { sx, sy } = getLocalCoords(e);
     const w = screenToWorld(sx, sy);
+
+    if (e.button === 0 && toolMode === 'rooms') {
+      const wallHandle = hitTestVWallEndpoint(sx, sy);
+      if (wallHandle) {
+        dragRef.current = {
+          type: 'wallmove',
+          startScreenX: sx,
+          startScreenY: sy,
+          startCamX: 0,
+          startCamY: 0,
+          startWX: w.x,
+          startWY: w.y,
+          curWX: w.x,
+          curWY: w.y,
+          brushPts: [],
+          wallId: wallHandle.wallId,
+          wallFixedX: wallHandle.fixedX,
+          wallFixedY: wallHandle.fixedY,
+        };
+        return;
+      }
+    }
 
     if (e.button === 1 || e.altKey || toolMode === 'pan') {
       dragRef.current = {
@@ -962,6 +1075,12 @@ export const HouseMapCanvas: React.FC<HouseMapCanvasProps> = ({
         onTogglePlace(hitPlace.id);
         return;
       }
+      const hitWall = hitTestVWall(sx, sy);
+      if (hitWall) {
+        onSelectWall(hitWall.id);
+        return;
+      }
+      if (selectedWallId) onSelectWall(null);
       const hit = hitTestRoom(w.x, w.y);
       if (hit) {
         onToggleRoom(hit.id);
@@ -1001,7 +1120,7 @@ export const HouseMapCanvas: React.FC<HouseMapCanvasProps> = ({
       drag.brushPts.push([w.x, w.y]);
       return;
     }
-    if (drag.type === 'zone' || drag.type === 'place' || drag.type === 'nogo' || drag.type === 'vwall') {
+    if (drag.type === 'zone' || drag.type === 'place' || drag.type === 'nogo' || drag.type === 'vwall' || drag.type === 'wallmove') {
       drag.curWX = w.x;
       drag.curWY = w.y;
       return;
@@ -1064,10 +1183,18 @@ export const HouseMapCanvas: React.FC<HouseMapCanvasProps> = ({
       onAddNoGo(drag.startWX, drag.startWY, drag.curWX, drag.curWY);
     } else if (drag.type === 'vwall' && dist > minDrag) {
       onAddVWall(drag.startWX, drag.startWY, drag.curWX, drag.curWY);
+    } else if (drag.type === 'wallmove' && drag.wallId) {
+      onMoveVWall(drag.wallId, {
+        x1: Math.round(drag.wallFixedX!),
+        y1: Math.round(drag.wallFixedY!),
+        x2: Math.round(drag.curWX),
+        y2: Math.round(drag.curWY),
+      });
     }
 
     dragRef.current.type = 'none';
     dragRef.current.brushPts = [];
+    dragRef.current.wallId = null;
   };
 
   const handleDoubleClick = (e: React.MouseEvent) => {
