@@ -177,25 +177,34 @@ async fn post_command(
     AxumPath(action): AxumPath<String>,
 ) -> impl IntoResponse {
     let res = match action.to_lowercase().as_str() {
+        // XR500-PRG (cloud DP map): 2=power_go, 3=mode, 101=pause
         "start" => {
             let mut m = Map::new();
-            m.insert("4".into(), json!("smart"));
-            m.insert("1".into(), json!(true));
+            m.insert("3".into(), json!("smart"));
+            m.insert("2".into(), json!(true));
             s.tuya.set_dps(m).await
         }
-        "pause" => s.tuya.set_dp(2, json!(true)).await,
+        // DP 101 is true while cleaning and false while paused (verified 2026-12-18)
+        "pause" => s.tuya.set_dp(101, json!(false)).await,
+        "resume" => s.tuya.set_dp(101, json!(true)).await,
         "dock" => {
             let mut m = Map::new();
-            m.insert("3".into(), json!(true));
-            m.insert("4".into(), json!("chargego"));
+            m.insert("2".into(), json!(false));
+            m.insert("3".into(), json!("chargego"));
             s.tuya.set_dps(m).await
         }
-        "locate" => s.tuya.set_dp(11, json!(true)).await,
         "wallfollow" => {
             let mut m = Map::new();
-            m.insert("4".into(), json!("wallfollow"));
-            m.insert("1".into(), json!(true));
+            m.insert("3".into(), json!("wall_follow"));
+            m.insert("2".into(), json!(true));
             s.tuya.set_dps(m).await
+        }
+        // XR500-PRG has no locate DP; refuse instead of sending to a dead DP
+        "locate" => {
+            return (
+                StatusCode::NOT_IMPLEMENTED,
+                Json(json!({"error": "locate not supported on XR500-PRG"})),
+            )
         }
         _ => return (StatusCode::BAD_REQUEST, Json(json!({"error": "unknown action"}))),
     };
@@ -213,7 +222,8 @@ async fn post_suction(State(s): State<AppState>, Json(req): Json<LevelReq>) -> J
         "high" | "max" => "strong",
         other => other,
     };
-    let ok = s.tuya.set_dp(9, json!(mapped)).await.is_ok();
+    // Suction level is DP 14 (verified via /api/status, which reads "14" for suction); DP 9 is unrelated.
+    let ok = s.tuya.set_dp(14, json!(mapped)).await.is_ok();
     Json(json!({"status": "ok", "suction": mapped, "success": ok}))
 }
 
@@ -243,7 +253,8 @@ async fn post_direction(State(s): State<AppState>, Json(req): Json<DirReq>) -> J
 
 async fn post_volume(State(s): State<AppState>, Json(req): Json<VolReq>) -> Json<Value> {
     let v = req.volume.clamp(0, 100);
-    let ok = s.tuya.set_dp(26, json!(v)).await.is_ok();
+    // XR500-PRG cloud DP map: volume is DP 112 (DP 26 does not exist on this model)
+    let ok = s.tuya.set_dp(112, json!(v)).await.is_ok();
     Json(json!({"status": "ok", "volume": v, "success": ok}))
 }
 
@@ -342,7 +353,18 @@ async fn post_clean_zones(State(s): State<AppState>, Json(req): Json<ZonesReq>) 
         })
         .collect();
     match s.tuya.clean_zones(&tuya_zones).await {
-        Ok(pkt) => (StatusCode::OK, Json(json!({"status": "ok", "success": true, "packet": pkt}))),
+        Ok(pkt) => {
+            // NOTE: DP 3 mode value for zone cleaning still needs hardware verification
+            // (schema lists smart/zone/part/.../selectroom; currently sending "smart").
+            let mut m = Map::new();
+            m.insert("3".into(), json!("smart"));
+            m.insert("2".into(), json!(true));
+            let started = s.tuya.set_dps(m).await.is_ok();
+            (
+                StatusCode::OK,
+                Json(json!({"status": "ok", "success": true, "started": started, "packet": pkt})),
+            )
+        }
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e.to_string()}))),
     }
 }
