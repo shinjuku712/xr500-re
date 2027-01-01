@@ -36,10 +36,15 @@
 | **Single Native Binary** | Rust (`tokio` + `axum` + `rust-embed`) compiles the backend, CLI, LAN scanner, and embedded React UI into one standalone binary. |
 | **Local SLAM Stream** | Reads the vacuum's live occupancy grid (`hoslmap\0`), cleaned area (`hoslcac\0`), and 1 Hz trajectory (`hosltraj`) directly from onboard TCP port `9999` without Tuya Cloud. |
 | **Quick Map & Room Management** | Silent house-mapping mode (suction and water off) for unmapped robots, plus room auto-segmentation (`DP 101`) and map reset (`DP 13`). |
-| **Permanent Custom Places** | Define clickable named areas that span across multiple rooms (e.g., a corridor, under a dining table, or entryway) and clean them with one click. |
+| **Room Editing & Cleaning (PRG)** | Split (`0x31`) and merge (`0x32`) rooms with adjacency checks, automatic exit from cut-line drawing mode, and room-targeted cleaning (`0x37`) via `DP 104/105/108/109`. |
+| **Local Room Scheduler** | Schedule per-room cleaning on a local clock (`GET/POST /api/schedules`, `PATCH/DELETE /api/schedules/{id}`), persisted in private gitignored `docs/schedules.json` with warnings when room IDs change. |
+| **Virtual Wall Editor** | Select, drag endpoints, and delete virtual walls directly on the map canvas. |
+| **Permanent Custom Places** | Define clickable named areas anchored in Tuya coordinates with drag resizing (e.g., a corridor, under a dining table, or entryway) and clean them with one click. |
 | **Multiple Cleaning Modes** | Select native rooms (`1`), saved places (`N`), rectangular zones (`2`), freehand brush spots (`3`), go-to/spot pins (`4`), or saved presets. |
+| **XR500-PRG Profile** | Dedicated DP profile for XR500-PRG (`modelId: 000001y75v`) alongside existing T2/T3 support. |
+| **Optional Cloud Map Sync** | `scripts/sync_map.py` (using `~/.config/xr500/cloud.env` mode `600`) refreshes `~/.config/xr500/lay.bin`, which the panel reloads automatically. |
 | **Poop Guard** | Drop `DP 15 (0x1A)` No-Go exclusion bubbles (`5`/`P`), optional pre-flight floor confirmation, and optional webcam anomaly auto-halt. |
-| **Hardware Controls** | Suction, mop water flow, Y-pattern mop (`DP 104`), edge clean, speaker volume (`DP 26`), DND (`DP 25`), consumables (`DP 17/19/21/23`), and manual RC drive (`DP 12`). |
+| **Hardware Controls** | Suction, mop water flow, Y-pattern mop (`DP 104` on T3 / `DP 113` on PRG), edge clean, speaker volume, DND, consumables, and manual RC drive. |
 
 ---
 
@@ -148,8 +153,44 @@ Reverse-engineered and hardware-verified on live **Liectroux XR500T3** (`Lilin T
     - `0x1A` → **No-Go / Poop Zones:** `[zone_count] + N × [0][4][4 × (x, y) i16_be]`
   - **Clockwise Polygon Requirement:** XR500T3 SLAM polygons **must use Clockwise (`CW`) vertex winding** (`top-left → top-right → bottom-right → bottom-left`). Counter-clockwise boxes cause the robot to abort at the zone boundary and return to dock.
 
+### Verified XR500-PRG Protocol
+
+Verified against the official Thing Model (`modelId: 000001y75v`) and live device logs (see [`docs/prg_schema.json`](docs/prg_schema.json)):
+
+- **Core DPs:** `2` (`power_go`), `3` (`mode`), `5` (`status`), `6` (`electricity_left`), `14` (`suction`), `16` (`clean_area`), `17` (`clean_time`), `101` (`pause`), `102` (`water_mode`), `103` (`reset_map`), `104` (`request`), `105` (`command`), `106` (`path_data`), `107` (`switch_disturb`), `108` (`smart_rooms`), `109` (`rooms_msg`), `110` (`break_clean`), `111` (`voice_language`), `112` (`volume_set`), `113` (`y_mop`).
+- **Required Room Editing Sequence:**
+  1. `DP 104 = "in_map"`
+  2. `DP 105 = 0x30` (query rooms)
+  3. `DP 108 = "edit_rooms"`
+  4. `DP 104 = "get_map"`
+  5. Brief wait while listening for frames (~500 ms–1 s)
+  6. `DP 105 = 0x31` (split) or `0x32` (merge), monitoring `DP 109` for result bits.
+- **Note:** The panel checks room adjacency before sending a merge request, and exits cut-line drawing mode automatically after a split line is drawn.
+
+**`DP 109` (`rooms_msg`) Bitmap Bits:**
+
+| Bit | Value | Label |
+| ---: | ---: | :--- |
+| 0 | 1 | `split` |
+| 1 | 2 | `merger` |
+| 2 | 4 | `map` |
+| 3 | 8 | `robot_cleaning` |
+| 4 | 16 | `active_split` |
+| 5 | 32 | `not_by_human` |
+| 6 | 64 | `save_fail` |
+| 7 | 128 | `split_success` |
+| 8 | 256 | `merger_success` |
+| 9 | 512 | `choice_no_found` |
+| 10 | 1024 | `count_error` |
+| 11 | 2048 | `choice_set_ok` |
+
+### Local Room Scheduler
+
+The backend runs a background check every ~30 s in local server time (`GET/POST /api/schedules`, `PATCH/DELETE /api/schedules/{id}`). Schedules are stored in private, gitignored `docs/schedules.json` (empty by default). The UI warns when a saved `room_id` no longer exists in the current map (for example, after a `split` or `merge`).
+
 Deep-dive docs:
 - [`docs/dp_schema.json`](docs/dp_schema.json) — Complete DP definitions for T2 & T3 revisions
+- [`docs/prg_schema.json`](docs/prg_schema.json) — Complete DP definitions for XR500-PRG (`000001y75v`)
 - [`docs/raw_payloads.md`](docs/raw_payloads.md) — Binary struct layouts
 - [`docs/hardware_notes.md`](docs/hardware_notes.md) — SoC, UART 3.3V, Micro-USB, and `code.pack` firmware notes
 
@@ -186,3 +227,16 @@ systemctl --user enable --now xr500-web.service
 ## License
 
 Released under the [MIT License](LICENSE).
+
+## Room colors from a map snapshot
+
+The panel reads `~/.config/xr500/lay.bin` (override: `XR500_LAY_BIN`) and reloads it when it changes. It is used for display and to check split and merge requests. It is private: keep it out of the repository. To replace it:
+
+```bash
+cp NEW-lay.bin ~/.config/xr500/ && chmod 600 ~/.config/xr500/NEW-lay.bin
+ln -sfn NEW-lay.bin ~/.config/xr500/lay.bin
+```
+
+### Cloud Map Sync (Optional)
+
+To refresh `~/.config/xr500/lay.bin` from the cloud snapshot, configure credentials in `~/.config/xr500/cloud.env` (`chmod 600`) and run `scripts/sync_map.py`. The panel reloads `~/.config/xr500/lay.bin` automatically when it changes.

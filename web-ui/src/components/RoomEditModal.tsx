@@ -13,16 +13,12 @@ const SWATCHES = ['#38bdf8', '#34d399', '#fbbf24', '#a78bfa', '#f472b6', '#2dd4b
 export const RoomEditModal: React.FC<RoomEditModalProps> = ({ room, onClose, onSave }) => {
   const [name, setName] = useState('');
   const [color, setColor] = useState('#38bdf8');
-  const [suction, setSuction] = useState('normal');
-  const [water, setWater] = useState('closed');
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
     if (room) {
       setName(room.name);
       setColor(room.color);
-      setSuction(room.suction || 'normal');
-      setWater(room.water || 'closed');
     }
   }, [room]);
 
@@ -32,7 +28,7 @@ export const RoomEditModal: React.FC<RoomEditModalProps> = ({ room, onClose, onS
     e.preventDefault();
     setSaving(true);
     try {
-      await onSave(room.id, { name, color, suction, water });
+      await onSave(room.id, { name, color, suction: room.suction, water: room.water });
       onClose();
     } finally {
       setSaving(false);
@@ -44,7 +40,7 @@ export const RoomEditModal: React.FC<RoomEditModalProps> = ({ room, onClose, onS
       <form onSubmit={handleSubmit} className="ios-sheet w-full max-w-sm rounded-[26px] p-6">
         <div className="mb-5 flex items-center justify-between">
           <div>
-            <h3 className="text-[17px] font-semibold text-white">Room #{room.id + 1}</h3>
+            <h3 className="text-[17px] font-semibold text-white">Cômodo ID {room.id}</h3>
             <p className="text-[12px] text-[#c7c7cc]">Saved locally on this device</p>
           </div>
           <button
@@ -88,57 +84,6 @@ export const RoomEditModal: React.FC<RoomEditModalProps> = ({ room, onClose, onS
                   {color === sw && <Check className="h-4 w-4 text-black" />}
                 </button>
               ))}
-            </div>
-          </div>
-
-          <div className="space-y-3">
-            <div>
-              <label className="mb-1.5 block text-[12px] font-semibold uppercase tracking-wide text-[#c7c7cc]">
-                Suction
-              </label>
-              <div className="ios-segmented grid grid-cols-4 gap-1">
-                {[
-                  { id: 'turnoff', label: 'Off' },
-                  { id: 'gentle', label: 'Quiet' },
-                  { id: 'normal', label: 'Std' },
-                  { id: 'strong', label: 'Max' },
-                ].map((opt) => (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    onClick={() => setSuction(opt.id)}
-                    className={`rounded-full py-1.5 text-[12.5px] font-semibold transition ${
-                      suction === opt.id ? 'ios-segmented-active' : 'text-[#c7c7cc] hover:text-white'
-                    }`}
-                  >
-                    {opt.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-            <div>
-              <label className="mb-1.5 block text-[12px] font-semibold uppercase tracking-wide text-[#c7c7cc]">
-                Water
-              </label>
-              <div className="ios-segmented grid grid-cols-4 gap-1">
-                {[
-                  { id: 'closed', label: 'Dry' },
-                  { id: 'low', label: 'Low' },
-                  { id: 'middle', label: 'Med' },
-                  { id: 'high', label: 'High' },
-                ].map((opt) => (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    onClick={() => setWater(opt.id)}
-                    className={`rounded-full py-1.5 text-[12.5px] font-semibold transition ${
-                      water === opt.id ? 'ios-segmented-active' : 'text-[#c7c7cc] hover:text-white'
-                    }`}
-                  >
-                    {opt.label}
-                  </button>
-                ))}
-              </div>
             </div>
           </div>
         </div>

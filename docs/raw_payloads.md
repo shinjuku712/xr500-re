@@ -118,3 +118,51 @@ Sequence of 16-bit signed coordinate pairs `(x, y)` representing the vacuum's tr
 | `0x02` | 1 | `uint8` | `start_minute` | 0-59 |
 | `0x03` | 1 | `uint8` | `end_hour` | 0-23 |
 | `0x04` | 1 | `uint8` | `end_minute` | 0-59 |
+
+---
+
+## 7. XR500-PRG Room Editing & Cleaning (`DP 104 / 105 / 108 / 109`)
+
+Frame format for `DP 105` (`command`, raw bytes):
+
+```text
+[0xAA][len][cmd][...data][checksum]
+checksum = sum(cmd, ...data) & 0xFF
+len      = 1 + len(data)
+```
+
+### Verified Examples
+
+| Command | Meaning | Hex Frame |
+| :--- | :--- | :--- |
+| `0x30` | Query rooms | `aa 01 30 30` |
+| `0x32` | Merge rooms `4` and `8` | `aa 03 32 04 08 3e` |
+| `0x37` | Clean room `8` (`1` pass, `1` room) | `aa 04 37 01 01 08 41` |
+
+`0x31` is used for room split.
+
+### Required Edit Sequence (`split` / `merge`)
+
+1. `DP 104` (`request`) = `"in_map"`
+2. `DP 105` (`command`) = `aa 01 30 30` (`0x30` query)
+3. `DP 108` (`smart_rooms`) = `"edit_rooms"`
+4. `DP 104` (`request`) = `"get_map"`
+5. Brief wait (~500 ms–1 s) listening for frames
+6. `DP 105` (`command`) = `0x31` (split) or `0x32` (merge), then monitor `DP 109` (`rooms_msg`) for status bits.
+
+### `DP 109` (`rooms_msg`) Bitmap Bits
+
+| Bit | Value | Label |
+| ---: | ---: | :--- |
+| 0 | 1 | `split` |
+| 1 | 2 | `merger` |
+| 2 | 4 | `map` |
+| 3 | 8 | `robot_cleaning` |
+| 4 | 16 | `active_split` |
+| 5 | 32 | `not_by_human` |
+| 6 | 64 | `save_fail` |
+| 7 | 128 | `split_success` |
+| 8 | 256 | `merger_success` |
+| 9 | 512 | `choice_no_found` |
+| 10 | 1024 | `count_error` |
+| 11 | 2048 | `choice_set_ok` |

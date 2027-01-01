@@ -11,6 +11,7 @@ import {
   Crosshair,
   ShieldBan,
   Slash,
+  Scissors,
   Hand,
   ZoomIn,
   ZoomOut,
@@ -34,6 +35,7 @@ import type {
   RobotStatus,
   Room,
   SavedPreset,
+  SplitLine,
   TargetPin,
   ToolMode,
 } from './types';
@@ -83,6 +85,8 @@ export default function App() {
   const [toolMode, setToolMode] = useState<ToolMode>('rooms');
   const [selectedRoomIds, setSelectedRoomIds] = useState<number[]>([]);
   const [selectedPlaceIds, setSelectedPlaceIds] = useState<string[]>([]);
+  const [selectedWallId, setSelectedWallId] = useState<string | null>(null);
+  const [selectedNoGoId, setSelectedNoGoId] = useState<string | null>(null);
   const [roomPasses, setRoomPasses] = useState<number>(1);
   const [draftZones, setDraftZones] = useState<DraftZone[]>([]);
   const [draftPin, setDraftPin] = useState<TargetPin | null>(null);
@@ -97,7 +101,7 @@ export default function App() {
 
   // Poop Guard State
   const [poopRadiusPx, setPoopRadiusPx] = useState<number>(10);
-  const [preFlightGate, setPreFlightGate] = useState<boolean>(true);
+  const [preFlightGate, setPreFlightGate] = useState<boolean>(false);
   const [pendingAction, setPendingAction] = useState<{ label: string; run: () => Promise<void> } | null>(null);
 
   // Saved Quick-Clean Presets
@@ -115,12 +119,16 @@ export default function App() {
   const [zoomDelta, setZoomDelta] = useState({ dir: 0, seq: 0 });
   const [showGrid, setShowGrid] = useState(true);
   const [showTrajectory, setShowTrajectory] = useState(true);
-  const [inspectorOpen, setInspectorOpen] = useState(false);
-  const [inspectorTab, setInspectorTab] = useState<InspectorTab>('clean');
+  const [inspectorOpen, setInspectorOpen] = useState(true);
+  const [inspectorTab, setInspectorTab] = useState<InspectorTab>('rooms');
+  const [previewRoomId, setPreviewRoomId] = useState<number | null>(null);
+  const [splitLine, setSplitLine] = useState<SplitLine | null>(null);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [editingRoom, setEditingRoom] = useState<Room | null>(null);
   const [packets, setPackets] = useState<DispatchedPacket[]>([]);
   const [toast, setToast] = useState<string | null>(null);
+  // Stays on screen until dismissed: a refused clean must not look like a start.
+  const [zoneError, setZoneError] = useState<string | null>(null);
   const [syncing, setSyncing] = useState(false);
 
   const pushToast = useCallback((msg: string) => setToast(msg), []);
@@ -195,12 +203,33 @@ export default function App() {
       else if (e.key === '6') setToolMode('nogo');
       else if (e.key === '7') setToolMode('vwall');
       else if (e.key === '8' || e.key.toLowerCase() === 'h') setToolMode('pan');
+      else if (e.key === '9') { setToolMode('split'); setInspectorOpen(true); setInspectorTab('rooms'); }
       else if (e.key.toLowerCase() === 'r') setFitTrigger((n) => n + 1);
+      else if ((e.key === 'Delete' || e.key === 'Backspace') && selectedWallId) {
+        const wallId = selectedWallId;
+        setSelectedWallId(null);
+        api.deleteVirtualWall(wallId).then(() => {
+          pushToast('Virtual wall deleted');
+          refreshAll();
+        });
+      }
+      else if ((e.key === 'Delete' || e.key === 'Backspace') && selectedNoGoId) {
+        const zoneId = selectedNoGoId;
+        setSelectedNoGoId(null);
+        api.deleteNoGoZone(zoneId).then(async () => {
+          await api.pushNoGo();
+          pushToast('No-Go zone deleted');
+          refreshAll();
+        });
+      }
       else if (e.key === 'Escape') {
         setSelectedRoomIds([]);
         setSelectedPlaceIds([]);
+        setSelectedWallId(null);
+        setSelectedNoGoId(null);
         setDraftZones([]);
         setDraftPin(null);
+        setPreviewRoomId(null);
         setPendingAction(null);
         setNewPlaceRect(null);
         setEditingPlace(null);
@@ -209,7 +238,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, []);
+  }, [selectedWallId, selectedNoGoId, refreshAll, pushToast]);
 
   const runWithPoopCheck = (label: string, fn: () => Promise<void>) => {
     if (preFlightGate) {
@@ -219,47 +248,57 @@ export default function App() {
     }
   };
 
-  const handleToggleRoom = useCallback((roomId: number) => {
-    setSelectedRoomIds((prev) =>
-      prev.includes(roomId) ? prev.filter((id) => id !== roomId) : [...prev, roomId]
-    );
-  }, []);
-
   const handleTogglePlace = useCallback((placeId: string) => {
+    setPreviewRoomId(null);
     setSelectedPlaceIds((prev) =>
       prev.includes(placeId) ? prev.filter((id) => id !== placeId) : [...prev, placeId]
     );
   }, []);
 
   const handleAddDraftZone = useCallback((zone: Omit<DraftZone, 'id'>) => {
+    setPreviewRoomId(null);
     setDraftZones((prev) => [...prev, { ...zone, id: `z-${Date.now()}` }]);
   }, []);
 
   const executeCleanRooms = async (ids: number[], passes: number) => {
-    const res = await api.cleanRooms(ids, passes);
-    recordPacket(`Rooms [${ids.join(',')}] (${passes}×)`, res.packet);
-    pushToast(`Cleaning ${ids.length} room(s) · ${passes}×`);
+    try {
+      const res = await api.cleanRooms(ids, passes);
+      recordPacket(`Rooms [${ids.join(',')}] (${passes}×)`, res.packet);
+      pushToast('Limpeza do cômodo iniciada');
+    } catch (e) {
+      pushToast(e instanceof Error ? e.message : String(e));
+    }
     refreshAll();
   };
 
   const executeCleanZones = async (zones: DraftZone[]) => {
-    const res = await api.cleanZones(zones);
-    recordPacket(`Zones (${zones.length})`, res.packet);
-    pushToast(`Dispatched ${zones.length} zone(s)`);
+    setZoneError(null);
+    try {
+      const res = await api.cleanZones(zones);
+      if (!res.started) throw new Error("Início não confirmado.");
+      recordPacket(`Zones (${zones.length})`, res.packet);
+      pushToast(res.clipped ? 'Limpeza por área iniciada com recorte da zona proibida' : 'Limpeza por área iniciada');
+    } catch (e) {
+      setZoneError(e instanceof Error ? e.message : String(e));
+    }
     refreshAll();
   };
 
   const executeGotoPin = async (pin: TargetPin) => {
-    const res = await api.gotoPoint(pin.x, pin.y, spotClean);
-    recordPacket(spotClean ? 'Spot Clean' : 'Go-To', res.packet);
-    pushToast(spotClean ? 'Spot cleaning target pin' : 'Navigating to pin');
+    try {
+      const res = await api.gotoPoint(pin.x, pin.y, spotClean);
+      recordPacket(spotClean ? 'Spot Clean' : 'Go-To', res.packet);
+      pushToast('Comando de ponto enviado; execução não confirmada');
+    } catch (e) {
+      pushToast(e instanceof Error ? e.message : String(e));
+    }
     refreshAll();
   };
 
   const handleDropPoop = async (x: number, y: number) => {
     const res = await api.addPoopHazard(x, y, poopRadiusPx, 'Pet Hazard');
     if (res.packet) recordPacket('Poop No-Go (0x1A)', res.packet);
-    pushToast('💩 Hazard locked & pushed to robot');
+    pushToast('Hazard salvo; o robô não confirmou a zona proibida');
     refreshAll();
   };
 
@@ -297,12 +336,16 @@ export default function App() {
   }, [pushToast, refreshAll]);
 
   const handleSegmentRooms = useCallback(async () => {
-    await api.segmentRooms();
-    pushToast('Requested room auto-segmentation');
+    try {
+      await api.segmentRooms();
+    } catch (e) {
+      pushToast(e instanceof Error ? e.message : String(e));
+    }
     refreshAll();
   }, [pushToast, refreshAll]);
 
   const handleResetMap = useCallback(async () => {
+    if (!window.confirm('Apagar o mapa salvo NO ROBÔ? Isso não pode ser desfeito.')) return;
     await api.resetMap();
     setSelectedRoomIds([]);
     setSelectedPlaceIds([]);
@@ -324,15 +367,25 @@ export default function App() {
   const battery = status?.battery ?? 0;
   const isCharging = status?.status === 'charging' || status?.status === 'charge_done';
 
-  const getPrimaryAction = () => {
+  const getPrimaryAction = (): { label: string; disabled?: boolean; onClick: () => void } => {
+    // The room picked last wins: picking a place, zone or pin clears it.
+    const room = previewRoomId !== null ? roomsById.get(previewRoomId) : undefined;
+    if (room) {
+      const live = mapState?.floorplan?.source === 'local_hoslam_9999';
+      return {
+        label: live ? `Limpar ${room.name}` : `Limpar ${room.name} (mapa salvo)`,
+        disabled: !live,
+        onClick: () => runWithPoopCheck(`Limpar ${room.name}`, () => executeCleanRooms([room.id], 1)),
+      };
+    }
     if (selectedPlaceIds.length > 0) {
       const picked = selectedPlaceIds
         .map((id) => placesById.get(id))
         .filter((p): p is CustomPlace => Boolean(p));
       const label =
         picked.length === 1
-          ? `Clean ${picked[0].name} · ${picked[0].area_m2}m²`
-          : `Clean ${picked.length} Places`;
+          ? `${picked[0].name} · ${picked[0].area_m2}m²`
+          : `${picked.length} áreas`;
       const zones: DraftZone[] = picked.map((p) => ({
         id: p.id,
         x1: p.x1,
@@ -375,6 +428,7 @@ export default function App() {
       label: 'Full Clean',
       onClick: () =>
         runWithPoopCheck('Start full-house auto clean', async () => {
+          if (!window.confirm('Iniciar a limpeza da casa inteira? Para limpar só um cômodo, cancele e selecione a área no mapa.')) return;
           await api.sendCommand('start');
           pushToast('Started full-house auto clean');
           refreshAll();
@@ -393,6 +447,7 @@ export default function App() {
     { id: 'poop', label: 'Poop', k: '5', icon: <span className="text-xs leading-none">💩</span>, warn: true },
     { id: 'nogo', label: 'No-Go', k: '6', icon: <ShieldBan className="h-3.5 w-3.5" />, warn: true },
     { id: 'vwall', label: 'Wall', k: '7', icon: <Slash className="h-3.5 w-3.5" />, warn: true },
+    { id: 'split', label: 'Split', k: '9', icon: <Scissors className="h-3.5 w-3.5" />, warn: true },
     { id: 'pan', label: 'Pan', k: '8', icon: <Hand className="h-3.5 w-3.5" /> },
   ];
 
@@ -403,7 +458,6 @@ export default function App() {
         mapState={mapState}
         toolMode={toolMode}
         selectedRoomIds={selectedRoomIds}
-        onToggleRoom={handleToggleRoom}
         onEditRoom={setEditingRoom}
         selectedPlaceIds={selectedPlaceIds}
         onTogglePlace={handleTogglePlace}
@@ -411,6 +465,10 @@ export default function App() {
           setEditingPlace(pl);
           setPlaceNameInput(pl.name);
           setPlaceColorInput(pl.color);
+        }}
+        onResizePlace={async (placeId, rect) => {
+          await api.updateCustomPlace(placeId, rect);
+          refreshAll();
         }}
         onDraftNewPlace={(rect) => {
           setNewPlaceRect(rect);
@@ -421,17 +479,45 @@ export default function App() {
         onAddDraftZone={handleAddDraftZone}
         draftPin={draftPin}
         spotClean={spotClean}
-        onSetDraftPin={setDraftPin}
+        onSetDraftPin={(pin) => {
+          setPreviewRoomId(null);
+          setDraftPin(pin);
+        }}
+        onSelectRoom={(id) => {
+          setPreviewRoomId(id);
+          setInspectorOpen(true);
+          setInspectorTab('rooms');
+        }}
         onAddNoGo={async (x1, y1, x2, y2) => {
           await api.addNoGoZone(x1, y1, x2, y2);
-          const res = await api.pushNoGo();
+          const res = await api.pushNoGo().catch((e) => { pushToast(e.message); throw e; });
           if (res.packet) recordPacket('No-Go (0x1A)', res.packet);
-          pushToast('No-Go Zone pushed to robot');
+          pushToast('Zona proibida salva e enviada ao robô');
           refreshAll();
         }}
         onAddVWall={async (x1, y1, x2, y2) => {
           await api.addVirtualWall(x1, y1, x2, y2);
           pushToast('Virtual Wall saved');
+          refreshAll();
+        }}
+        selectedWallId={selectedWallId}
+        onSelectWall={(id) => {
+          setSelectedWallId(id);
+          if (id) setSelectedNoGoId(null);
+        }}
+        onMoveVWall={async (wallId, rect) => {
+          await api.updateVirtualWall(wallId, rect);
+          refreshAll();
+        }}
+        selectedNoGoId={selectedNoGoId}
+        onSelectNoGo={(id) => {
+          setSelectedNoGoId(id);
+          if (id) setSelectedWallId(null);
+        }}
+        onResizeNoGo={async (zoneId, rect) => {
+          await api.updateNoGoZone(zoneId, rect);
+          await api.pushNoGo();
+          pushToast('Zona proibida salva e enviada ao robô');
           refreshAll();
         }}
         onDropPoop={handleDropPoop}
@@ -440,6 +526,14 @@ export default function App() {
         zoomDelta={zoomDelta}
         showGrid={showGrid}
         showTrajectory={showTrajectory}
+        previewRoom={previewRoomId !== null ? roomsById.get(previewRoomId) ?? null : null}
+        splitLine={splitLine}
+        onSetSplitLine={(line) => {
+          setSplitLine(line);
+          setToolMode('rooms');
+          setInspectorOpen(true);
+          setInspectorTab('rooms');
+        }}
       />
 
       {/* EMPTY-MAP ONBOARDING CARD (BRAND-NEW / UNMAPPED ROBOT) */}
@@ -502,11 +596,11 @@ export default function App() {
 
           <div className="flex items-center gap-3">
             <span className="rounded-full bg-[#2c2c2e] px-2.5 py-0.5 font-mono text-[11px] font-medium capitalize text-white">
-              {(status?.status ?? 'standby').replace('_', ' ')}
+              {(status && !status.online ? 'Sem confirmação' : status?.status ?? 'standby').replace('_', ' ')}
             </span>
             <BatteryRing pct={battery} charging={isCharging} />
             <span className="hidden font-mono text-[12px] text-[#e5e5ea] md:inline">
-              {status?.clean_area_m2 ?? 0}m² · {status?.clean_time_min ?? 0}m
+              {status?.online ? `${status.clean_area_m2}m² · ${status.clean_time_min}m` : "Dados indisponíveis"}
             </span>
           </div>
         </div>
@@ -628,6 +722,8 @@ export default function App() {
         toolMode === 'place' ||
         selectedRoomIds.length > 0 ||
         selectedPlaceIds.length > 0 ||
+        selectedWallId ||
+        selectedNoGoId ||
         draftZones.length > 0 ||
         draftPin) && (
         <div className="pointer-events-none fixed inset-x-0 bottom-20 z-30 flex justify-center px-4">
@@ -665,6 +761,16 @@ export default function App() {
                 />
               </div>
             )}
+            {selectedWallId && (
+              <span className="text-[#e5e5ea]">
+                Virtual Wall selected — drag an endpoint to move it, <span className="font-semibold text-white">Delete</span> to remove
+              </span>
+            )}
+            {selectedNoGoId && (
+              <span className="text-[#e5e5ea]">
+                No-Go Zone selected — drag a corner to resize, <span className="font-semibold text-white">Delete</span> to remove
+              </span>
+            )}
             {(selectedRoomIds.length > 0 || selectedPlaceIds.length > 0) && (
               <div className="flex items-center gap-1.5">
                 <span className="text-[#c7c7cc]">Passes</span>
@@ -680,6 +786,35 @@ export default function App() {
                   </button>
                 ))}
               </div>
+            )}
+            {selectedWallId && (
+              <button
+                onClick={async () => {
+                  const wallId = selectedWallId;
+                  setSelectedWallId(null);
+                  await api.deleteVirtualWall(wallId);
+                  pushToast('Virtual wall deleted');
+                  refreshAll();
+                }}
+                className="flex items-center gap-1 text-[13px] font-medium text-[#ff453a] hover:text-[#ff6961]"
+              >
+                <Trash2 className="h-3.5 w-3.5" /> Delete Wall
+              </button>
+            )}
+            {selectedNoGoId && (
+              <button
+                onClick={async () => {
+                  const zoneId = selectedNoGoId;
+                  setSelectedNoGoId(null);
+                  await api.deleteNoGoZone(zoneId);
+                  await api.pushNoGo();
+                  pushToast('Zona removida do painel; o robô não confirmou');
+                  refreshAll();
+                }}
+                className="flex items-center gap-1 text-[13px] font-medium text-[#ff453a] hover:text-[#ff6961]"
+              >
+                <Trash2 className="h-3.5 w-3.5" /> Delete No-Go
+              </button>
             )}
             {(selectedRoomIds.length > 0 || selectedPlaceIds.length > 0 || draftZones.length > 0 || draftPin) && (
               <button
@@ -726,7 +861,8 @@ export default function App() {
 
           <button
             onClick={primary.onClick}
-            className="flex items-center gap-2 rounded-full bg-[#0a84ff] px-4 py-2 text-[13px] font-semibold text-white shadow-[0_6px_20px_rgba(10,132,255,0.4)] transition hover:bg-[#409cff] active:scale-[0.98]"
+            disabled={primary.disabled}
+            className="flex items-center gap-2 rounded-full bg-[#0a84ff] px-4 py-2 text-[13px] font-semibold text-white shadow-[0_6px_20px_rgba(10,132,255,0.4)] transition hover:bg-[#409cff] active:scale-[0.98] disabled:cursor-not-allowed disabled:bg-[#2c2c2e] disabled:text-[#8e8e93] disabled:shadow-none"
           >
             <Play className="h-3.5 w-3.5 fill-current" />
             {primary.label}
@@ -795,8 +931,12 @@ export default function App() {
           refreshAll();
         }}
         onWater={async (lvl) => {
-          await api.setWater(lvl);
-          pushToast(`Water: ${lvl}`);
+          try {
+            await api.setWater(lvl);
+            pushToast(`Water: ${lvl}`);
+          } catch (e) {
+            pushToast(e instanceof Error ? e.message : String(e));
+          }
           refreshAll();
         }}
         onVolume={async (v) => {
@@ -820,8 +960,12 @@ export default function App() {
           })
         }
         onResetConsumable={async (part) => {
-          await api.resetConsumable(part);
-          pushToast(`Reset ${part} counter`);
+          try {
+            await api.resetConsumable(part);
+            pushToast(`Reset ${part} counter`);
+          } catch (e) {
+            pushToast(e instanceof Error ? e.message : String(e));
+          }
           refreshAll();
         }}
         onQuickMap={() => runWithPoopCheck('Quick Map House (Silent)', handleQuickMap)}
@@ -835,7 +979,7 @@ export default function App() {
         onDeleteHazard={async (id) => {
           const res = await api.deletePoopHazard(id);
           if (res.packet) recordPacket('Clear Hazard (0x1A)', res.packet);
-          pushToast('Hazard cleared & synced');
+          pushToast('Hazard removido do painel; o robô não confirmou');
           refreshAll();
         }}
         onSelectPoopTool={() => {
@@ -851,19 +995,33 @@ export default function App() {
           refreshAll();
           refreshDps();
         }}
+        mapSource={mapState?.floorplan?.source}
+        snapshotTs={mapState?.floorplan?.rooms_snapshot_ts}
+        previewRoomId={previewRoomId}
+        onSelectPreviewRoom={setPreviewRoomId}
+        onEditRoom={setEditingRoom}
+        onCleanRoomBbox={async (room) => {
+          await runWithPoopCheck(`Limpar ${room.name}`, () => executeCleanRooms([room.id], 1));
+        }}
+        toolMode={toolMode}
+        onChangeToolMode={setToolMode}
+        splitLine={splitLine}
+        onSetSplitLine={setSplitLine}
+        onRecordSplitPacket={(label, pkt) => recordPacket(label, pkt)}
       />
 
       {/* SPOTLIGHT COMMAND PALETTE (Cmd/Ctrl+K) */}
       <CommandPalette
         open={paletteOpen}
         onClose={() => setPaletteOpen(false)}
-        rooms={rooms}
+        rooms={[]} /* no per-room cleaning on the XR500 */
         places={customPlaces}
         presets={presets}
         onQuickMap={() => runWithPoopCheck('Quick Map House (Silent)', handleQuickMap)}
         onCommand={(cmd) => {
           if (cmd === 'start' || cmd === 'wallfollow') {
             runWithPoopCheck(cmd === 'start' ? 'Full-house clean' : 'Wall-follow clean', async () => {
+              if (cmd === 'start' && !window.confirm('Iniciar a limpeza da casa inteira, mesmo que haja um cômodo selecionado?')) return;
               await api.sendCommand(cmd);
               pushToast(cmd === 'start' ? 'Started full clean' : 'Started wall-follow');
               refreshAll();
@@ -907,7 +1065,7 @@ export default function App() {
             <p className="text-[14px] leading-relaxed text-[#e5e5ea]">
               About to run: <span className="font-semibold text-white">{pendingAction.label}</span>.
               {hazards.length > 0
-                ? ` ${hazards.length} active Poop No-Go bubble(s) are locked onto the robot.`
+                ? ` ${hazards.length} Poop No-Go no painel; o robô não confirmou que os aplica.`
                 : ' Quick check — is the floor clear of dog poop?'}
             </p>
             <div className="mt-6 flex flex-wrap items-center justify-end gap-2">
@@ -939,6 +1097,19 @@ export default function App() {
               </button>
             </div>
           </div>
+        </div>
+      )}
+
+      {zoneError && (
+        <div
+          role="alert"
+          className="fixed top-20 left-1/2 z-[60] w-[min(92vw,28rem)] -translate-x-1/2 rounded-2xl bg-[#3a1d1d] p-4 text-[13px] text-white shadow-xl"
+        >
+          <p className="font-semibold text-[#ff6961]">Limpeza por área não confirmada</p>
+          <p className="mt-1 leading-relaxed">{zoneError}</p>
+          <button onClick={() => setZoneError(null)} className="mt-3 font-semibold text-[#409cff]">
+            Entendi
+          </button>
         </div>
       )}
 

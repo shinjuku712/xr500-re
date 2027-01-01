@@ -30,11 +30,14 @@ import type {
   RobotStatus,
   Room,
   SavedPreset,
+  SplitLine,
+  ToolMode,
 } from '../types';
 import { PoopGuardPanel } from './PoopGuardPanel';
+import { RoomsPanelSection } from './RoomsPanelSection';
 import { Ios26Slider, Ios26Toggle } from './IosControls';
 
-export type InspectorTab = 'clean' | 'care' | 'poop' | 'lab';
+export type InspectorTab = 'rooms' | 'clean' | 'care' | 'poop' | 'lab';
 
 interface InspectorPanelProps {
   open: boolean;
@@ -71,11 +74,21 @@ interface InspectorPanelProps {
   rawDps: RawDpsResponse | null;
   packets: DispatchedPacket[];
   onInjectDp: (dp: string, val: unknown) => Promise<void>;
+  mapSource?: string;
+  snapshotTs?: number | null;
+  previewRoomId: number | null;
+  onSelectPreviewRoom: (id: number | null) => void;
+  onEditRoom: (room: Room) => void;
+  onCleanRoomBbox: (room: Room) => Promise<void>;
+  toolMode: ToolMode;
+  onChangeToolMode: (m: ToolMode) => void;
+  splitLine: SplitLine | null;
+  onSetSplitLine: (line: SplitLine | null) => void;
+  onRecordSplitPacket?: (label: string, pkt: { dp: number; base64: string; hex: string; bytes: number }) => void;
 }
 
 const SUCTION_OPTS = [
-  { id: 'turnoff', label: 'Off' },
-  { id: 'gentle', label: 'Quiet' },
+  { id: 'quiet', label: 'Quiet' },
   { id: 'normal', label: 'Std' },
   { id: 'strong', label: 'Max' },
 ];
@@ -93,6 +106,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   onTabChange,
   onClose,
   status,
+  rooms,
   selectedRoomIds,
   draftZones,
   presets,
@@ -120,6 +134,17 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   rawDps,
   packets,
   onInjectDp,
+  mapSource,
+  snapshotTs,
+  previewRoomId,
+  onSelectPreviewRoom,
+  onEditRoom,
+  onCleanRoomBbox,
+  toolMode,
+  onChangeToolMode,
+  splitLine,
+  onSetSplitLine,
+  onRecordSplitPacket,
 }) => {
   const [presetName, setPresetName] = useState('');
   const [dpId, setDpId] = useState('16');
@@ -158,6 +183,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   const volDisplay = localVol ?? status?.volume ?? 80;
 
   const tabs: { id: InspectorTab; label: string; icon: React.ReactNode; badge?: number }[] = [
+    { id: 'rooms', label: 'Cômodos', icon: <LayoutGrid className="h-3.5 w-3.5" /> },
     { id: 'clean', label: 'Control', icon: <Sliders className="h-3.5 w-3.5" /> },
     { id: 'care', label: 'Care', icon: <Wrench className="h-3.5 w-3.5" /> },
     {
@@ -187,7 +213,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   const sortedDpKeys = Object.keys(dps).sort((a, b) => (parseInt(a, 10) || 0) - (parseInt(b, 10) || 0));
 
   return (
-    <aside className="ios-sheet fixed right-4 top-20 bottom-24 z-30 flex w-[396px] max-w-[calc(100vw-2rem)] flex-col overflow-hidden rounded-[28px]">
+    <aside className="ios-sheet fixed right-4 top-20 bottom-24 z-30 flex w-[430px] max-w-[calc(100vw-2rem)] flex-col overflow-hidden rounded-[28px]">
       {/* iOS 26 Full-Capsule Segmented Tab Bar */}
       <div className="flex items-center justify-between gap-2.5 px-4 pt-4 pb-2.5">
         <div className="ios-segmented flex flex-1 items-center gap-1">
@@ -220,6 +246,23 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
 
       {/* Scrollable Body */}
       <div className="flex-1 space-y-5 overflow-y-auto px-4 pt-2 pb-5">
+        {tab === 'rooms' && (
+          <RoomsPanelSection
+            rooms={rooms}
+            mapSource={mapSource}
+            snapshotTs={snapshotTs}
+            status={status}
+            previewRoomId={previewRoomId}
+            onSelectPreviewRoom={onSelectPreviewRoom}
+            onEditRoom={onEditRoom}
+            onCleanRoomBbox={onCleanRoomBbox}
+            toolMode={toolMode}
+            onChangeToolMode={onChangeToolMode}
+            splitLine={splitLine}
+            onSetSplitLine={onSetSplitLine}
+            onRecordSplitPacket={onRecordSplitPacket}
+          />
+        )}
         {tab === 'clean' && (
           <>
             {/* Quick-Clean Presets */}
@@ -291,7 +334,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 <div className="flex items-center gap-1.5 px-1 text-[12px] font-semibold uppercase tracking-wide text-[#c7c7cc]">
                   <Wind className="h-3.5 w-3.5 text-[#64d2ff]" /> Suction Power
                 </div>
-                <div className="ios-segmented grid grid-cols-4 gap-1">
+                <div className="ios-segmented grid grid-cols-3 gap-1">
                   {SUCTION_OPTS.map((s) => (
                     <button
                       key={s.id}

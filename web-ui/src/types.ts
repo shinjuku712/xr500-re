@@ -1,4 +1,4 @@
-export type ToolMode = 'rooms' | 'place' | 'zone' | 'brush' | 'pin' | 'poop' | 'nogo' | 'vwall' | 'pan';
+export type ToolMode = 'rooms' | 'place' | 'zone' | 'brush' | 'pin' | 'poop' | 'nogo' | 'vwall' | 'split' | 'pan';
 
 export interface ConsumableInfo {
   remaining: number;
@@ -19,7 +19,7 @@ export interface RobotStatus {
   battery: number;
   clean_area_m2: number;
   clean_time_min: number;
-  fault_code: number;
+  fault_code: number | null;
   fault_messages: string[];
   locate: boolean;
   volume?: number;
@@ -45,6 +45,8 @@ export interface Room {
   area_m2: number;
   suction: string;
   water: string;
+  bbox?: [number, number, number, number] | null;
+  bbox_overlap_ids?: number[];
 }
 
 export interface Obstacle {
@@ -119,7 +121,9 @@ export interface SavedPreset {
 }
 
 export interface Floorplan {
+  rooms_snapshot_ts?: number | null;
   name?: string;
+  source?: string;
   is_real_slam?: boolean;
   map_id?: number;
   width?: number;
@@ -172,4 +176,92 @@ export interface DispatchedPacket {
   base64: string;
   hex: string;
   bytes: number;
+}
+
+export interface SplitLine {
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+}
+
+export interface SplitRoomRequest {
+  x1?: number;
+  y1?: number;
+  x2?: number;
+  y2?: number;
+  tx1?: number;
+  ty1?: number;
+  tx2?: number;
+  ty2?: number;
+  room_id?: number;
+  dry_run?: boolean;
+}
+
+export interface MergeRoomsRequest {
+  room_a: number;
+  room_b: number;
+  dry_run?: boolean;
+}
+
+export interface SplitRoomResponse {
+  dry_run?: boolean;
+  sent: boolean;
+  success: boolean;
+  coord_source?: 'pixel' | 'tuya';
+  room_id?: number;
+  room_a?: number;
+  room_b?: number;
+  line_px?: SplitLine;
+  line_ok?: boolean;
+  line_error?: string | null;
+  extended?: boolean;
+  dp109_code?: number | null;
+  dp109_stale?: boolean;
+  tx1?: number;
+  ty1?: number;
+  tx2?: number;
+  ty2?: number;
+  dp109_error: boolean;
+  dp109_values?: unknown[];
+  packet?: { dp: number; base64: string; hex: string; bytes: number };
+  message?: string;
+  error?: string;
+}
+
+export interface RoomSchedule {
+  id: string;
+  name: string;
+  room_ids: number[];
+  time: string;
+  days: number[];
+  passes: number;
+  enabled: boolean;
+  last_run_date: string | null;
+  last_run_at: string | null;
+  last_result: string | null;
+}
+
+export interface SchedulesResponse {
+  schedules: RoomSchedule[];
+  server_time: string;
+  timezone: string;
+}
+
+export interface CreateScheduleRequest {
+  name?: string;
+  room_ids: number[];
+  time: string;
+  days: number[];
+  passes?: number;
+  enabled?: boolean;
+}
+
+export interface UpdateScheduleRequest {
+  name?: string;
+  room_ids?: number[];
+  time?: string;
+  days?: number[];
+  passes?: number;
+  enabled?: boolean;
 }

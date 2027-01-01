@@ -6,14 +6,19 @@
 //!   - b"hosltraj"  : live f32 (x, y) robot trajectory & pose (~1 Hz)
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::Path;
+use std::time::Instant;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::{sleep, timeout};
 
-#[derive(Debug, Clone, Serialize)]
+const SNAPSHOT_PATH: &str = "docs/last_hoslam.json";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HoSlamSnapshot {
     pub width: usize,
     pub height: usize,
@@ -34,9 +39,47 @@ pub struct HoSlamSnapshot {
     pub clean_time_s: u32,
 }
 
+/// Saved room map (cell value `id << 2`) with its own size and origin, which
+/// may differ from the live grid once HoSLAM expands the map.
+pub struct RoomLayer<'a> {
+    pub grid: &'a [u8],
+    pub width: usize,
+    pub height: usize,
+    pub origin_x: i32,
+    pub origin_y: i32,
+}
+
+impl RoomLayer<'_> {
+    /// Cells to add to a layer position to get the live grid position.
+    pub fn offset_to(&self, snap: &HoSlamSnapshot) -> (isize, isize) {
+        let cells = |live: i32, saved: i32| ((live - saved) as f64 / 10.0).round() as isize;
+        (cells(snap.origin_x, self.origin_x), cells(snap.origin_y, self.origin_y))
+    }
+
+    /// Paints rooms over live floor or unknown cells; live walls always win.
+    fn paint(&self, (dx, dy): (isize, isize), width: usize, grid: &mut [u8]) {
+        for (i, &rv) in self.grid.iter().enumerate() {
+            if rv >= 240 || rv & 3 != 0 {
+                continue;
+            }
+            let x = (i % self.width) as isize + dx;
+            let y = (i / self.width) as isize + dy;
+            if x < 0 || y < 0 || x >= width as isize {
+                continue;
+            }
+            if let Some(cell) = grid.get_mut(y as usize * width + x as usize) {
+                if *cell == 244 || *cell == 255 {
+                    *cell = rv;
+                }
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct InnerState {
     snap: Option<HoSlamSnapshot>,
+    last_saved: Option<Instant>,
 }
 
 #[derive(Clone)]
@@ -46,7 +89,11 @@ pub struct HoSlamClient {
 
 impl HoSlamClient {
     pub fn spawn(ip: String, port: u16) -> Self {
-        let inner = Arc::new(Mutex::new(InnerState::default()));
+        let initial_snap = load_snapshot(Path::new(SNAPSHOT_PATH));
+        let inner = Arc::new(Mutex::new(InnerState {
+            snap: initial_snap,
+            last_saved: None,
+        }));
         let bg = inner.clone();
         tokio::spawn(async move {
             loop {
@@ -79,21 +126,12 @@ impl HoSlamClient {
         Self { inner }
     }
 
-    pub fn snapshot(&self, room_overlay: Option<&[u8]>) -> Option<(HoSlamSnapshot, String)> {
+    pub fn snapshot(&self, rooms: Option<&RoomLayer>) -> Option<(HoSlamSnapshot, String)> {
         let g = self.inner.lock().unwrap();
         let snap = g.snap.as_ref()?.clone();
         let mut final_grid = snap.grid_bytes.clone();
-        if let Some(overlay) = room_overlay {
-            if overlay.len() == final_grid.len() {
-                for i in 0..final_grid.len() {
-                    if final_grid[i] == 244 {
-                        let rv = overlay[i];
-                        if rv < 240 && (rv & 3) == 0 {
-                            final_grid[i] = rv;
-                        }
-                    }
-                }
-            }
+        if let Some(layer) = rooms {
+            layer.paint(layer.offset_to(&snap), snap.width, &mut final_grid);
         }
         let b64 = B64.encode(&final_grid);
         Some((snap, b64))
@@ -191,7 +229,7 @@ fn handle_map(body: &[u8], state: &Arc<Mutex<InnerState>>) {
     } else {
         (dock_x, dock_y, 0.0)
     };
-    g.snap = Some(HoSlamSnapshot {
+    let new_snap = HoSlamSnapshot {
         width: w,
         height: h,
         origin_x: ox * 10,
@@ -209,7 +247,39 @@ fn handle_map(body: &[u8], state: &Arc<Mutex<InnerState>>) {
         robot_heading: rh,
         clean_area_m2: prev.as_ref().map(|p| p.clean_area_m2).unwrap_or(0.0),
         clean_time_s: prev.as_ref().map(|p| p.clean_time_s).unwrap_or(0),
-    });
+    };
+    let should_save = g
+        .last_saved
+        .map(|t| t.elapsed() >= Duration::from_secs(5))
+        .unwrap_or(true);
+    let to_save = if should_save {
+        g.last_saved = Some(Instant::now());
+        Some(new_snap.clone())
+    } else {
+        None
+    };
+    g.snap = Some(new_snap);
+    drop(g);
+    if let Some(snap) = to_save {
+        save_snapshot(&snap, Path::new(SNAPSHOT_PATH));
+    }
+}
+
+fn load_snapshot(path: &Path) -> Option<HoSlamSnapshot> {
+    let text = fs::read_to_string(path).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+fn save_snapshot(snap: &HoSlamSnapshot, path: &Path) {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension("json.tmp");
+    if let Ok(text) = serde_json::to_string(snap) {
+        if fs::write(&tmp, text).is_ok() {
+            let _ = fs::rename(&tmp, path);
+        }
+    }
 }
 
 fn handle_cac(body: &[u8], state: &Arc<Mutex<InnerState>>) {
@@ -256,5 +326,19 @@ fn handle_traj(body: &[u8], state: &Arc<Mutex<InnerState>>) {
             }
         }
         s.trajectory = pts;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rooms_shift_with_origin_and_keep_walls() {
+        let layer = RoomLayer { grid: &[0, 8, 255, 12], width: 2, height: 2, origin_x: 20, origin_y: 20 };
+        // Live grid grew by one column to the left: 3x2, wall under room 2.
+        let mut live = [244, 255, 249, 244, 244, 244];
+        layer.paint((1, 0), 3, &mut live);
+        assert_eq!(live, [244, 0, 249, 244, 244, 12]);
     }
 }

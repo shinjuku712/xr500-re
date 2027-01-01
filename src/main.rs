@@ -1,5 +1,6 @@
 mod hoslam;
 mod map_state;
+mod schedule;
 mod tuya;
 mod web;
 
@@ -83,7 +84,10 @@ async fn main() -> Result<()> {
             let sim = cfg.simulation;
             let client = Arc::new(TuyaClient::new(cfg));
             let map = map_state::MapState::new(robot_ip, sim);
-            let app = web::build_router(web::AppState { tuya: client, map });
+            let schedules = Arc::new(schedule::ScheduleStore::new("docs/schedules.json"));
+            let state = web::AppState { tuya: client, map, schedules };
+            schedule::spawn_scheduler(state.clone());
+            let app = web::build_router(state);
             let addr = format!("{host}:{port}");
             let listener = tokio::net::TcpListener::bind(&addr).await?;
             println!("XR500 Local Studio running at http://{addr}");

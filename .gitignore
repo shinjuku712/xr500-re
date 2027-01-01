@@ -28,3 +28,9 @@ firmware/*_extracted/
 # React web-ui build dependencies
 web-ui/node_modules/
 web-ui/tsconfig.tsbuildinfo
+
+# Local runtime state & room edit backups
+docs/last_hoslam.json
+docs/schedules.json
+docs/map_config.nogo-backup.json
+scripts/__pycache__/

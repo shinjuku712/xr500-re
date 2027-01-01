@@ -74,11 +74,11 @@ impl TuyaConfig {
     }
 }
 
+
 pub struct TuyaClient {
     pub cfg: TuyaConfig,
     seq: Mutex<u32>,
     last_dps: Arc<Mutex<Map<String, Value>>>,
-    has_connected: Arc<Mutex<bool>>,
     io_lock: tokio::sync::Mutex<()>,
 }
 
@@ -110,7 +110,6 @@ impl TuyaClient {
             cfg,
             seq: Mutex::new(1),
             last_dps: Arc::new(Mutex::new(init)),
-            has_connected: Arc::new(Mutex::new(false)),
             io_lock: tokio::sync::Mutex::new(()),
         }
     }
@@ -135,7 +134,7 @@ impl TuyaClient {
         Ok(out)
     }
 
-    fn encrypt_ecb(key: &[u8; 16], plain: &[u8]) -> Result<Vec<u8>> {
+    pub(crate) fn encrypt_ecb(key: &[u8; 16], plain: &[u8]) -> Result<Vec<u8>> {
         let enc = Aes128EcbEnc::new(key.into());
         let mut buf = vec![0u8; plain.len() + 16];
         buf[..plain.len()].copy_from_slice(plain);
@@ -145,7 +144,7 @@ impl TuyaClient {
         Ok(ct.to_vec())
     }
 
-    fn decrypt_ecb(key: &[u8; 16], cipher: &[u8]) -> Result<Vec<u8>> {
+    pub(crate) fn decrypt_ecb(key: &[u8; 16], cipher: &[u8]) -> Result<Vec<u8>> {
         if cipher.is_empty() || cipher.len() % 16 != 0 {
             return Err(anyhow!("Invalid ciphertext length {}", cipher.len()));
         }
@@ -234,10 +233,16 @@ impl TuyaClient {
         if n > 0 {
             if let Some(dps) = self.parse_response_dps(&key, &resp[..n]) {
                 let mut cache = self.last_dps.lock().unwrap();
+                let changed = ["2","3","5","101"].iter().any(|&k|
+                    dps.get(k).is_some_and(|v| cache.get(k) != Some(v)));
                 for (k, v) in &dps {
                     cache.insert(k.clone(), v.clone());
                 }
-                *self.has_connected.lock().unwrap() = true;
+                if changed {
+                    eprintln!("XR500 telemetry mode={} status={} power={} running={}",
+                        cache.get("3").unwrap_or(&Value::Null), cache.get("5").unwrap_or(&Value::Null),
+                        cache.get("2").unwrap_or(&Value::Null), cache.get("101").unwrap_or(&Value::Null));
+                }
                 return Ok(Some(dps));
             }
         }
@@ -273,16 +278,12 @@ impl TuyaClient {
             "t": Self::now_ts(),
         });
         match self.exchange(CMD_DP_QUERY, body, false).await {
-            Ok(_) => {
-                let dps = self.last_dps.lock().unwrap().clone();
-                let online = *self.has_connected.lock().unwrap();
-                (dps, online, None)
+            Ok(Some(data)) if data.contains_key("5") => {
+                (self.last_dps.lock().unwrap().clone(), true, None)
             }
-            Err(e) => {
-                let dps = self.last_dps.lock().unwrap().clone();
-                let online = *self.has_connected.lock().unwrap();
-                (dps, online, Some(e.to_string()))
-            }
+            Ok(_) => (self.last_dps.lock().unwrap().clone(), false,
+                Some("Sem confirmação do estado atual do robô".into())),
+            Err(e) => (self.last_dps.lock().unwrap().clone(), false, Some(e.to_string())),
         }
     }
 
@@ -301,30 +302,27 @@ impl TuyaClient {
             "online": online,
             "simulation": self.cfg.simulation,
             "error": err,
-            "profile": "T3",
+            "profile": "XR500-PRG",
             "ip": self.cfg.ip,
-            "power": bool_or("1"),
-            "mode": str_or("4", "standby"),
+            "power": bool_or("2"),
+            "mode": str_or("3", "standby"),
             "status": str_or("5", "standby"),
-            "suction": str_or("9", "normal"),
-            "water_level": str_or("10", "closed"),
-            "battery": int_or("8", 0),
-            "clean_area_m2": int_or("7", 0),
-            "clean_time_min": int_or("6", 0),
-            "fault_code": int_or("28", 0),
+            "suction": str_or("14", "normal"),
+            "water_level": match str_or("102", "").as_str() { "0" => "closed", "1" => "low", "2" => "middle", "3" => "high", _ => "n/a" },
+            "battery": int_or("6", 0),
+            "clean_area_m2": int_or("16", 0),
+            "clean_time_min": int_or("17", 0),
+            "fault_code": if online {dps.get("18")} else {None},
             "fault_messages": [],
-            "locate": bool_or("11"),
-            "volume": int_or("26", 80),
-            "dnd": bool_or("25"),
-            "break_clean": bool_or("27"),
-            "y_mop": bool_or("104"),
-            "custom_mode": bool_or("105"),
-            "consumables": {
-                "edge_brush": { "remaining": int_or("17", 0), "max": 200 },
-                "roll_brush": { "remaining": int_or("19", 0), "max": 300 },
-                "filter": { "remaining": int_or("21", 0), "max": 120 },
-                "duster_cloth": { "remaining": int_or("23", 0), "max": 120 }
-            },
+            "locate": false,
+            "volume": int_or("112", 80),
+            "dnd": dps.get("107").and_then(Value::as_bool).unwrap_or(false),
+            "break_clean": dps.get("110").and_then(Value::as_bool).unwrap_or(false),
+            "y_mop": dps.get("113").and_then(Value::as_bool).unwrap_or(false),
+            "custom_mode": false,
+            // XR500-PRG reports no consumable DPs; DP 17 is clean_time here, so
+            // the old readings were wrong. Null hides the bars instead of showing 0%.
+            "consumables": null,
             "raw_dps": dps
         })
     }
@@ -353,24 +351,6 @@ impl TuyaClient {
         self.set_dps(m).await
     }
 
-    /// Pack Tuya Laser Sweeper DP 15 (command_trans) frame:
-    /// [0xAA][len_hi][len_lo][cmd][...data][checksum = sum(cmd + data) & 0xFF]
-    pub fn pack_laser_frame(cmd: u8, data: &[u8]) -> Vec<u8> {
-        let body_len = (1 + data.len()) as u16;
-        let mut sum: u32 = cmd as u32;
-        for &b in data {
-            sum += b as u32;
-        }
-        let chk = (sum & 0xFF) as u8;
-        let mut out = Vec::with_capacity(4 + data.len() + 1);
-        out.push(0xAA);
-        out.extend_from_slice(&body_len.to_be_bytes());
-        out.push(cmd);
-        out.extend_from_slice(data);
-        out.push(chk);
-        out
-    }
-
     fn summarize(dp: u32, frame: &[u8]) -> PacketSummary {
         PacketSummary {
             dp,
@@ -384,67 +364,193 @@ impl TuyaClient {
         }
     }
 
-    pub async fn clean_rooms(&self, room_ids: &[u8], passes: u8) -> Result<PacketSummary> {
-        let mut data = Vec::with_capacity(2 + room_ids.len());
-        data.push(passes.clamp(1, 2));
-        data.push(room_ids.len() as u8);
+    /// Command 0x37: aa <len> 37 <passes> <count> <ids..> <chk>. Captured from the
+    /// Tuya app: `aa 04 37 01 01 08 41` cleans room 8 once.
+    pub fn clean_rooms_frame(room_ids: &[u8], passes: u8) -> Result<Vec<u8>> {
+        if room_ids.is_empty() || room_ids.len() > 32 {
+            return Err(anyhow!("Selecione de 1 a 32 cômodos."));
+        }
+        if passes != 1 {
+            return Err(anyhow!("Por enquanto só uma passagem por cômodo."));
+        }
+        let mut data = vec![passes, room_ids.len() as u8];
         data.extend_from_slice(room_ids);
-        let frame = Self::pack_laser_frame(0x14, &data);
-        let pkt = Self::summarize(15, &frame);
-        self.set_dp(15, json!(pkt.base64)).await?;
-        Ok(pkt)
+        Ok(Self::edit_frame(0x37, &data))
     }
 
-    /// Hardware-verified CW polygon Zone Clean (DP 15 cmd 0x28).
-    /// Expands 2x passes into repeated polygons so XR500T3 firmware executes both passes.
-    pub async fn clean_zones(&self, zones: &[(i16, i16, i16, i16, u8)]) -> Result<PacketSummary> {
-        let mut expanded = Vec::new();
-        for &(x1, y1, x2, y2, passes) in zones {
-            for _ in 0..passes.clamp(1, 2) {
-                expanded.push((x1, y1, x2, y2));
-            }
+    pub async fn clean_rooms(&self, room_ids: &[u8], passes: u8) -> Result<PacketSummary> {
+        let packet = Self::summarize(105, &Self::clean_rooms_frame(room_ids, passes)?);
+        let mut cmd = Map::new();
+        cmd.insert("105".into(), json!(packet.base64));
+        self.set_dps(cmd).await?;
+        Ok(packet)
+    }
+
+    // XR500 PRG, one rectangle, one pass. Only the 0x20 section describes
+    // the area. Do not replay unrelated (empty) settings from a status report.
+    pub fn zone_frame(left:i16, bottom:i16, right:i16, top:i16) -> Result<Vec<u8>> {
+        if left >= right || bottom >= top { return Err(anyhow!("Área inválida")); }
+        let mut frame = vec![0xaa, 0x12, 0x10, 1];
+        for v in [left,top,right,top,right,bottom,left,bottom] {
+            frame.extend_from_slice(&v.to_be_bytes());
         }
-        let mut data = Vec::with_capacity(2 + expanded.len() * 17);
-        data.push(1u8);
-        data.push(expanded.len() as u8);
-        for (x1, y1, x2, y2) in expanded {
-            data.push(4u8); // vertex_count = 4, CLOCKWISE order!
-            for v in [x1, y2, x2, y2, x2, y1, x1, y1] {
-                data.extend_from_slice(&v.to_be_bytes());
-            }
-        }
-        let frame = Self::pack_laser_frame(0x28, &data);
-        let pkt = Self::summarize(15, &frame);
-        self.set_dp(15, json!(pkt.base64)).await?;
-        Ok(pkt)
+        frame.push(frame[2..].iter().fold(0u8, |sum, b| sum.wrapping_add(*b)));
+        Ok(frame)
+    }
+
+    pub fn zone_packet(rect: (i16,i16,i16,i16)) -> Result<PacketSummary> {
+        let (l,b,r,t)=rect;
+        Ok(Self::summarize(105,&Self::zone_frame(l,b,r,t)?))
+    }
+
+    pub async fn send_zone(&self, packet:&PacketSummary) -> Result<()> {
+        // Command 0x10 sets the zone (the robot reports it back as 0x20). Captured from the Tuya app.
+        let mut cmd = Map::new();
+        cmd.insert("105".into(),json!(packet.base64));
+        self.set_dps(cmd).await
+    }
+
+    /// Command 0x13 (the robot reports it back as 0x23). Captured from the Tuya app.
+    pub fn goto_frame(x: i16, y: i16) -> Vec<u8> {
+        let mut frame = vec![0xaa, 0x06, 0x13, 1];
+        frame.extend_from_slice(&x.to_be_bytes());
+        frame.extend_from_slice(&y.to_be_bytes());
+        frame.push(frame[2..].iter().fold(0u8, |sum, b| sum.wrapping_add(*b)));
+        frame
     }
 
     pub async fn goto_point(&self, x: i16, y: i16) -> Result<PacketSummary> {
-        let mut data = Vec::with_capacity(4);
-        data.extend_from_slice(&x.to_be_bytes());
-        data.extend_from_slice(&y.to_be_bytes());
-        let frame = Self::pack_laser_frame(0x16, &data);
-        let pkt = Self::summarize(15, &frame);
-        self.set_dp(15, json!(pkt.base64)).await?;
-        Ok(pkt)
+        let packet = Self::summarize(105, &Self::goto_frame(x, y));
+        let mut cmd = Map::new();
+        cmd.insert("105".into(), json!(packet.base64));
+        self.set_dps(cmd).await?;
+        Ok(packet)
     }
 
-    /// Push all No-Go / Poop Hazard exclusion boxes (DP 15 cmd 0x1A, CW polygons).
+    /// Command 0x14 (reported back as 0x24) replaces the whole forbidden zone list.
+    /// Boxes are (left, bottom, right, top). An empty list clears all zones.
+    /// Captured from the Tuya app.
+    pub fn nogo_frame(boxes: &[(i16, i16, i16, i16)]) -> Result<Vec<u8>> {
+        if boxes.len() > 15 { return Err(anyhow!("O robô aceita no máximo 15 zonas e paredes.")); }
+        let mut frame = vec![0xaa, (2 + 16 * boxes.len()) as u8, 0x14, boxes.len() as u8];
+        for &(l, b, r, t) in boxes {
+            for v in [l, t, r, t, r, b, l, b] { frame.extend_from_slice(&v.to_be_bytes()); }
+        }
+        frame.push(frame[2..].iter().fold(0u8, |sum, b| sum.wrapping_add(*b)));
+        Ok(frame)
+    }
+
     pub async fn push_nogo_zones(&self, boxes: &[(i16, i16, i16, i16)]) -> Result<PacketSummary> {
-        let mut data = Vec::with_capacity(1 + boxes.len() * 18);
-        data.push(boxes.len() as u8);
-        for &(x1, y1, x2, y2) in boxes {
-            data.push(0u8); // mode 0 = full forbidden
-            data.push(4u8); // vertex_count = 4, CW
-            for v in [x1, y2, x2, y2, x2, y1, x1, y1] {
-                data.extend_from_slice(&v.to_be_bytes());
+        let packet = Self::summarize(105, &Self::nogo_frame(boxes)?);
+        self.set_dp(105, json!(packet.base64)).await?;
+        Ok(packet)
+    }
+
+    /// Frame `aa <len> <cmd> <data..> <chk>`, chk = sum(cmd and data) & 0xff.
+    fn edit_frame(cmd: u8, data: &[u8]) -> Vec<u8> {
+        let mut frame = vec![0xaa, data.len() as u8 + 1, cmd];
+        frame.extend_from_slice(data);
+        frame.push(frame[2..].iter().fold(0u8, |sum, b| sum.wrapping_add(*b)));
+        frame
+    }
+
+    /// Command 0x30, sent by the Tuya app when it opens the room editor.
+    pub fn edit_query_frame() -> Vec<u8> {
+        Self::edit_frame(0x30, &[])
+    }
+
+    /// Command 0x31 (split): aa 0a 31 <room_id> <x1> <y1> <x2> <y2> <chk>, i16 BE.
+    pub fn split_room_frame(room_id: u8, x1: i16, y1: i16, x2: i16, y2: i16) -> Result<Vec<u8>> {
+        if x1 == x2 && y1 == y2 {
+            return Err(anyhow!("Linha de corte inválida: os dois pontos são iguais."));
+        }
+        let mut data = vec![room_id];
+        for v in [x1, y1, x2, y2] {
+            data.extend_from_slice(&v.to_be_bytes());
+        }
+        Ok(Self::edit_frame(0x31, &data))
+    }
+
+    /// Command 0x32 (merge): aa 03 32 <room_a> <room_b> <chk>.
+    pub fn merge_rooms_frame(room_a: u8, room_b: u8) -> Result<Vec<u8>> {
+        if room_a == room_b {
+            return Err(anyhow!("Escolha dois cômodos diferentes."));
+        }
+        Ok(Self::edit_frame(0x32, &[room_a, room_b]))
+    }
+
+    pub fn command_packet(frame: &[u8]) -> PacketSummary {
+        Self::summarize(105, frame)
+    }
+
+    /// Removes the next complete Tuya frame from `buf`, if one has arrived.
+    fn take_frame(buf: &mut Vec<u8>) -> Option<Vec<u8>> {
+        let start = buf.windows(4).position(|w| w == PREFIX.to_be_bytes())?;
+        buf.drain(..start);
+        let len = u32::from_be_bytes(buf.get(12..16)?.try_into().ok()?) as usize;
+        let end = 16usize.checked_add(len)?;
+        (buf.len() >= end).then(|| buf.drain(..end).collect())
+    }
+
+    /// Reads every frame pushed by the robot during `window`, one DP map per frame.
+    async fn listen(&self, stream: &mut TcpStream, key: &[u8; 16], buf: &mut Vec<u8>, window: Duration) -> Vec<Map<String, Value>> {
+        let deadline = tokio::time::Instant::now() + window;
+        let mut seen = Vec::new();
+        let mut chunk = [0u8; 4096];
+        while let Ok(Ok(n @ 1..)) = tokio::time::timeout_at(deadline, stream.read(&mut chunk)).await {
+            buf.extend_from_slice(&chunk[..n]);
+            while let Some(frame) = Self::take_frame(buf) {
+                if let Some(dps) = self.parse_response_dps(key, &frame) {
+                    self.last_dps.lock().unwrap().extend(dps.clone());
+                    seen.push(dps);
+                }
             }
         }
-        let frame = Self::pack_laser_frame(0x1A, &data);
-        let pkt = Self::summarize(15, &frame);
-        self.set_dp(15, json!(pkt.base64)).await?;
-        Ok(pkt)
+        seen
     }
+
+    fn control_dps_frame(&self, key: &[u8; 16], dps: Value) -> Result<Vec<u8>> {
+        let body = json!({
+            "devId": self.cfg.device_id,
+            "uid": self.cfg.device_id,
+            "t": Self::now_ts(),
+            "dps": dps,
+        });
+        let mut payload = V33_HEADER.to_vec();
+        payload.extend(Self::encrypt_ecb(key, &serde_json::to_vec(&body)?)?);
+        Ok(self.build_frame(CMD_CONTROL, &payload))
+    }
+
+    /// Sends the app room-editor prelude (DP 104 `in_map`, DP 105 `0x30`,
+    /// DP 108 `edit_rooms`, DP 104 `get_map`), waits briefly while listening,
+    /// then sends `edit` on the same open connection so short pushes
+    /// (DP 109 pulsing to 0 within a second) are not lost. Returns what the
+    /// robot pushed after `edit`.
+    pub async fn send_edit(&self, query: &PacketSummary, edit: &PacketSummary) -> Result<Vec<Map<String, Value>>> {
+        if self.cfg.simulation {
+            return Ok(Vec::new());
+        }
+        let _guard = self.io_lock.lock().await;
+        let key = self.key_bytes()?;
+        let addr = format!("{}:{}", self.cfg.ip, self.cfg.port);
+        let mut stream = timeout(Duration::from_secs(3), TcpStream::connect(&addr))
+            .await
+            .context("TCP connect timeout on port 6668")?
+            .context("TCP connect failed on port 6668")?;
+        let mut buf = Vec::new();
+        for dps in [
+            json!({ "104": "in_map" }),
+            json!({ "105": query.base64 }),
+            json!({ "108": "edit_rooms" }),
+            json!({ "104": "get_map" }),
+        ] {
+            stream.write_all(&self.control_dps_frame(&key, dps)?).await?;
+        }
+        self.listen(&mut stream, &key, &mut buf, Duration::from_millis(750)).await;
+        stream.write_all(&self.control_dps_frame(&key, json!({ "105": edit.base64 }))?).await?;
+        Ok(self.listen(&mut stream, &key, &mut buf, Duration::from_secs(5)).await)
+    }
+
 }
 
 /// Listen on UDP port 6667 for Tuya v3.3 encrypted LAN broadcasts (zero cloud).
@@ -507,4 +613,74 @@ pub async fn scan_lan(duration_secs: u64) -> Result<Vec<DiscoveredDevice>> {
     }
 
     Ok(found.into_values().collect())
+}
+
+#[cfg(test)]
+mod connectivity_tests {
+    use super::*;
+    #[test]
+    fn rectangle_matches_prg_report() {
+        let data = B64.decode("qgIjAM+qEiABA8z/XwVf/18FX/3LA8z9y4+qAiQA0KoCIQDN").unwrap();
+        let f = TuyaClient::zone_frame(972,-565,1375,-161).unwrap();
+        assert_eq!(&f[3..20], &data[8..25]);
+        let app = B64.decode("qhIQAQCSAYADngGAA57/dACS/3Rf").unwrap();
+        assert_eq!(TuyaClient::zone_frame(146,-140,926,384).unwrap(), app);
+        assert_eq!(f[20], f[2..20].iter().fold(0u8, |s, b| s.wrapping_add(*b)));
+        assert!(TuyaClient::zone_frame(1,0,1,2).is_err());
+    }
+    #[test]
+    fn goto_matches_app_capture() {
+        assert_eq!(TuyaClient::goto_frame(743,-520), B64.decode("qgYTAQLn/fjy").unwrap());
+    }
+    #[test]
+    fn room_edit_frames_match_app_captures() {
+        // Accepted split of room 1, then two refused ones.
+        for (frame, hex) in [
+            (TuyaClient::split_room_frame(1, 1630, -741, 420, -781), "aa0a3101065efd1b01a4fcf342"),
+            (TuyaClient::split_room_frame(3, 550, -611, 880, -511), "aa0a31030226fd9d0370fe0168"),
+            (TuyaClient::split_room_frame(3, 340, -161, 1170, -161), "aa0a31030154ff5f0492ff5fdb"),
+            (TuyaClient::merge_rooms_frame(4, 3), "aa0332040339"),
+            (Ok(TuyaClient::edit_query_frame()), "aa013030"),
+        ] {
+            let got: String = frame.unwrap().iter().map(|b| format!("{b:02x}")).collect();
+            assert_eq!(got, hex);
+        }
+        assert!(TuyaClient::split_room_frame(1, 10, 20, 10, 20).is_err());
+        assert!(TuyaClient::merge_rooms_frame(2, 2).is_err());
+    }
+    #[test]
+    fn nogo_matches_app_capture() {
+        assert_eq!(TuyaClient::nogo_frame(&[(1197,-795,1397,-474)]).unwrap(),
+            B64.decode("qhIUAQSt/iYFdf4mBXX85QSt/OV1").unwrap());
+        assert_eq!(TuyaClient::nogo_frame(&[]).unwrap(), B64.decode("qgIUABQ=").unwrap());
+    }
+    #[test]
+    fn prg_profile_separates_spot_and_zone_modes() {
+        let schema: Value = serde_json::from_str(include_str!("../docs/prg_schema.json")).unwrap();
+        let modes = schema["3"]["values"]["range"].as_array().unwrap();
+        for mode in ["part", "zone", "selectroom"] {
+            assert!(modes.contains(&json!(mode)));
+        }
+        assert_eq!(schema["5"]["code"], "status");
+        assert_eq!(schema["105"]["code"],"command");
+    }
+    #[tokio::test]
+    async fn cached_pause_does_not_imply_current_connection() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = TuyaClient::new(TuyaConfig {
+            ip: "127.0.0.1".into(), device_id: "test".into(),
+            local_key: "0123456789abcdef".into(), port: listener.local_addr().unwrap().port(),
+            simulation: false,
+        });
+        client.last_dps.lock().unwrap().insert("5".into(), json!("paused"));
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0; 512];
+            let _ = stream.read(&mut buf).await;
+        });
+        let (data, online, error) = client.get_raw_dps().await;
+        assert!(!online);
+        assert!(error.is_some());
+        assert_eq!(data["5"], "paused");
+    }
 }

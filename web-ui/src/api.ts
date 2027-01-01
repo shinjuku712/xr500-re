@@ -1,4 +1,4 @@
-import type { DraftZone, MapState, RawDpsResponse, RobotStatus, Room } from './types';
+import type { DraftZone, MapState, RawDpsResponse, RobotStatus, Room, SplitRoomRequest, MergeRoomsRequest, SplitRoomResponse, SchedulesResponse, RoomSchedule, CreateScheduleRequest, UpdateScheduleRequest } from './types';
 
 async function req<T>(url: string, options?: RequestInit): Promise<T> {
   const res = await fetch(url, {
@@ -7,7 +7,13 @@ async function req<T>(url: string, options?: RequestInit): Promise<T> {
   });
   if (!res.ok) {
     const text = await res.text();
-    throw new Error(text || `HTTP ${res.status}`);
+    let message = text;
+    try {
+      message = JSON.parse(text).error ?? text;
+    } catch {
+      // not JSON: keep the raw text
+    }
+    throw new Error(message || `HTTP ${res.status}`);
   }
   return res.json();
 }
@@ -76,7 +82,7 @@ export const api = {
     ),
 
   cleanZones: (zones: DraftZone[]) =>
-    req<{ status: string; packet: PacketSummary }>('/api/clean-zones', {
+    req<{ started: boolean; clipped: boolean; packet: PacketSummary }>('/api/clean-zones', {
       method: 'POST',
       body: JSON.stringify({
         zones: zones.map((z) => ({
@@ -95,6 +101,28 @@ export const api = {
       body: JSON.stringify({ x, y, spot_clean }),
     }),
 
+  splitRoom: async (payload: SplitRoomRequest): Promise<SplitRoomResponse> => {
+    const res = await fetch('/api/map/rooms/split', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    return data as SplitRoomResponse;
+  },
+
+  mergeRooms: async (payload: MergeRoomsRequest): Promise<SplitRoomResponse> => {
+    const res = await fetch('/api/map/rooms/merge', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    return data as SplitRoomResponse;
+  },
+
   updateRoom: (roomId: number, patch: Partial<Pick<Room, 'name' | 'color' | 'suction' | 'water'>>) =>
     req<{ status: string; room: Room }>(`/api/map/rooms/${roomId}`, {
       method: 'PATCH',
@@ -105,6 +133,12 @@ export const api = {
     req<{ status: string }>('/api/map/nogo', {
       method: 'POST',
       body: JSON.stringify({ x1, y1, x2, y2, name }),
+    }),
+
+  updateNoGoZone: (zoneId: string, rect: { x1: number; y1: number; x2: number; y2: number }) =>
+    req<{ status: string; zone: import('./types').NoGoZone }>(`/api/map/nogo/${zoneId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(rect),
     }),
 
   deleteNoGoZone: (zoneId: string) =>
@@ -118,6 +152,12 @@ export const api = {
 
   deleteVirtualWall: (wallId: string) =>
     req<{ status: string }>(`/api/map/vwall/${wallId}`, { method: 'DELETE' }),
+
+  updateVirtualWall: (wallId: string, rect: { x1: number; y1: number; x2: number; y2: number }) =>
+    req<{ status: string; wall: import('./types').VirtualWall }>(`/api/map/vwall/${wallId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(rect),
+    }),
 
   addPoopHazard: (x: number, y: number, radius_px = 10, label = 'Pet Hazard') =>
     req<{ status: string; packet: PacketSummary }>('/api/map/poop', {
@@ -146,7 +186,10 @@ export const api = {
       body: JSON.stringify(place),
     }),
 
-  updateCustomPlace: (placeId: string, patch: { name?: string; color?: string; passes?: number }) =>
+  updateCustomPlace: (
+    placeId: string,
+    patch: { name?: string; color?: string; passes?: number; x1?: number; y1?: number; x2?: number; y2?: number },
+  ) =>
     req<{ status: string; place: import('./types').CustomPlace }>(`/api/map/places/${placeId}`, {
       method: 'PATCH',
       body: JSON.stringify(patch),
@@ -160,4 +203,20 @@ export const api = {
   quickMap: () => req<{ status: string; success: boolean }>('/api/map/quick-map', { method: 'POST' }),
   segmentRooms: () => req<{ status: string; success: boolean }>('/api/map/segment', { method: 'POST' }),
   resetMap: () => req<{ status: string; success: boolean }>('/api/map/reset', { method: 'POST' }),
+
+  getSchedules: () => req<SchedulesResponse>('/api/schedules'),
+  createSchedule: (payload: CreateScheduleRequest) =>
+    req<{ schedule: RoomSchedule }>('/api/schedules', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateSchedule: (id: string, payload: UpdateScheduleRequest) =>
+    req<{ schedule: RoomSchedule }>(`/api/schedules/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  deleteSchedule: (id: string) =>
+    req<{ deleted: boolean; id: string }>(`/api/schedules/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
 };
